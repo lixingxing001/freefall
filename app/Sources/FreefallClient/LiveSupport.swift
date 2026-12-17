@@ -198,9 +198,10 @@ extension String {
 
 /// Plays the live agent's voice (PCM16 24 kHz mono chunks) as it streams in.
 public final class VoicePlayer {
-    let engine = AVAudioEngine()
-    let node = AVAudioPlayerNode()
-    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    // 未播放过语音时，停止任务和双击 Esc 不应创建音频设备。
+    lazy var engine = AVAudioEngine()
+    lazy var node = AVAudioPlayerNode()
+    lazy var format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     var started = false
     public var onLevel: ((Double) -> Void)?
 

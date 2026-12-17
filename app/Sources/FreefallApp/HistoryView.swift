@@ -85,7 +85,7 @@ struct HistoryView: View {
                     Text(meta(t, waited: waited)).font(T.caption).foregroundStyle(P.ink2)
                 }
                 if !t.notes.isEmpty {
-                    Text(t.notes.joined(separator: " ")).font(T.body).foregroundStyle(P.ink2)
+                    Text(t.notes.map { AppState.stopExplanation($0) ?? $0 }.joined(separator: " ")).font(T.body).foregroundStyle(P.ink2)
                         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
                 }
@@ -98,9 +98,13 @@ struct HistoryView: View {
                 }
                 HStack(spacing: 8) {
                     Button("模拟重放") {
-                        state.mode = .dryRun
+                        guard !state.independent else { return }
+                        state.selectRegular(.dryRun)
+                        guard state.mode == .dryRun else { return }
                         state.ask(t.title, replay: true)  // never remembered: the title may be model text
                     }.buttonStyle(SecondaryButton())
+                    .disabled(state.independent || state.requestPending || state.current != nil || state.menuBarActivity.isActive)
+                    .help(state.independent ? "独立控制已锁定目标应用，退出独立模式后可模拟重放。" : "仅模拟重放任务")
                     Button("复制日志") {
                         let log = t.steps.map { "\($0.line)\t\(String(format: "%.2f s", $0.totalMs / 1000))" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
@@ -118,7 +122,8 @@ struct HistoryView: View {
         let cal = Calendar.current
         let day = cal.isDateInToday(t.started) ? "今天" : cal.isDateInYesterday(t.started) ? "昨天"
             : t.started.formatted(.dateTime.day().month(.abbreviated))
-        var s = "\(day) \(t.started.formatted(date: .omitted, time: .shortened)) · \(InputMode(rawValue: t.mode)?.title ?? t.mode) · \(t.steps.count) 步 · \(String(format: "%.1f s", t.duration))"
+        let modeName = t.mode == "independent" ? "独立" : InputMode(rawValue: t.mode)?.title ?? t.mode
+        var s = "\(day) \(t.started.formatted(date: .omitted, time: .shortened)) · \(modeName) · \(t.steps.count) 步 · \(String(format: "%.1f s", t.duration))"
         if waited > 0 { s += String(format: "，其中等待确认 %.1f 秒", waited / 1000) }
         return s
     }

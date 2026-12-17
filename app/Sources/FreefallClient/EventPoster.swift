@@ -99,7 +99,15 @@ public final class CGEventPoster: EventPoster {
     private var downStrokes: [String: KeyStroke] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
-        let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
+        try post(e, to: target, lockedWindow: nil)
+    }
+
+    // 独立模式的目标窗口已由执行层检验，禁止重新命中前台窗口或读取系统鼠标。
+    func post(_ e: OSEvent, to target: PostTarget, lockedWindow: CGWindowID?) throws {
+        let point: CGPoint
+        if let x = e.x, let y = e.y { point = CGPoint(x: x, y: y) }
+        else if lockedWindow != nil { throw PostError.createFailed("independent_pointer_missing") }
+        else { point = e.usesPointer ? currentPoint(target) : .zero }
         switch e.kind {
         case .sleep:
             if e.ms > 0 { usleep(useconds_t(e.ms) * 1000) }
@@ -118,7 +126,7 @@ public final class CGEventPoster: EventPoster {
             if e.kind == .mouseDown || e.kind == .mouseUp {
                 ev.setIntegerValueField(.mouseEventClickState, value: Int64(e.clickState))
             }
-            if case .process(let pid) = target, let wid = Self.windowID(pid: pid, at: point) {
+            if case .process(let pid) = target, let wid = lockedWindow ?? Self.windowID(pid: pid, at: point) {
                 // Events posted to a process skip the window server's hit test;
                 // without a window number AppKit cannot route the click.
                 ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
@@ -150,6 +158,10 @@ public final class CGEventPoster: EventPoster {
                 throw PostError.createFailed("scroll")
             }
             ev.location = point
+            if let wid = lockedWindow {
+                ev.setIntegerValueField(Self.windowUnderPointer, value: Int64(wid))
+                ev.setIntegerValueField(Self.windowThatCanHandle, value: Int64(wid))
+            }
             tag(ev, flags: e.flags)
             deliver(ev, target)
         }

@@ -65,6 +65,8 @@ public struct CaptureOptions: Sendable {
 /// timestamped, with strictly increasing sequence numbers.
 public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public let options: CaptureOptions
+    // 由会话一次性指定，启动等待、跨显示器迁移及静态画面补帧均沿用同一个进程实例。
+    public let independentTarget: ProcessIdentity?
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
@@ -81,8 +83,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
 
-    public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
+    public init(options: CaptureOptions, clock: SessionClock, independentTarget: ProcessIdentity? = nil,
+                onFrame: @escaping (CapturedFrame) -> Void) {
         self.options = options
+        self.independentTarget = independentTarget
         self.clock = clock
         self.onFrame = onFrame
         self.display = Displays.geometry(for: options.displayID)
@@ -110,6 +114,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public func start() async throws {
+        if let id = independentTarget {
+            guard options.guardsFrames, id.pid > 0, id.pid != ProcessInfo.processInfo.processIdentifier,
+                  ProcessIdentity.of(id.pid) == id else { throw Self.stoppedError }
+        }
         wireMaskLog()
         var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         // A just-launched app can take a moment to appear in the shareable
@@ -120,8 +128,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if options.mode == .app, let target = options.targetApp {
             let deadline = Date().addingTimeInterval(options.targetWait)
             while true {
-                running = Self.targetProcess(target)
-                if let pid = running?.processIdentifier { targetApp = Self.capturableApp(pid: pid, in: content) }
+                if let id = independentTarget {
+                    guard !stopped, ProcessIdentity.of(id.pid) == id else { throw Self.stoppedError }
+                    targetApp = Self.capturableApp(pid: id.pid, in: content)
+                } else {
+                    running = Self.targetProcess(target)
+                    if let pid = running?.processIdentifier { targetApp = Self.capturableApp(pid: pid, in: content) }
+                }
                 if targetApp != nil || !(Date() < deadline) { break }  // `<` only: see #1167
                 try await Task.sleep(nanoseconds: 250_000_000)
                 content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -153,7 +166,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .targetApp:
             // Bind to this process instance (pid + start time) for the whole
             // capture; a later owner of the same pid is never captured.
-            guard let app = targetApp, let id = ProcessIdentity.of(app.processID) else { throw Self.stoppedError }
+            guard let app = targetApp, let id = ProcessIdentity.of(app.processID),
+                  independentTarget == nil || independentTarget == id else { throw Self.stoppedError }
             filter = Self.appFilter(scDisplay, app: app)
             bound = id
             // Crop only here, to the process matched and bound above.
@@ -211,7 +225,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFPS.rounded())))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.showsCursor = true
+        cfg.showsCursor = independentTarget == nil
         cfg.queueDepth = 3
         return cfg
     }
@@ -465,7 +479,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// The target process instance this capture is bound to (nil without a target app).
-    var bound: ProcessIdentity?
+    private var _bound: ProcessIdentity?
+    var bound: ProcessIdentity? {
+        get { stopLock.withLock { _bound } }
+        set { stopLock.withLock { _bound = newValue } }
+    }
 
     /// Password fields to black out of every frame (SecureFieldMask): the
     /// shared app's in Private mode, the whole screen's otherwise. A held
@@ -642,7 +660,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// (or the pid now belongs to another process) capture stops for good:
     /// a relaunch needs an explicit new session.
     func boundAlive(_ id: ProcessIdentity) -> Bool {
-        if ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)) { return true }
+        if (independentTarget == nil || independentTarget == id),
+           ProcessIdentity.stillBound(id, current: ProcessIdentity.of(id.pid)) { return true }
         stop()
         onError?("capture stopped: the target app exited")
         return false
@@ -699,6 +718,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil) {
+        if let id = independentTarget {
+            guard options.guardsFrames, !stopped, bound == id, (windows ?? 0) > 0, boundAlive(id) else { return }
+        }
         seq &+= 1
         let ts = clock.now()
         lastSent = ts

@@ -82,8 +82,9 @@ struct SettingsView: View {
         Form {
             Section(header: FormHeader("操作方式")) {
                 LabeledContent("执行模式") {
-                    ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
+                    ModeSegments(state: state).frame(width: 320)
                 }
+                if state.independent { IndependentTargetPicker(state: state) }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("速度").accessibilityHidden(true)
@@ -254,21 +255,27 @@ struct SettingsView: View {
     var privacy: some View {
         Form {
             Section(header: FormHeader("共享范围")) {
-                Picker("共享内容", selection: $state.captureMode) {
-                    Text("整个屏幕").tag(CaptureMode.screen)
-                    Text("隐私模式，仅共享一个应用").tag(CaptureMode.app)
-                }
-                if state.captureMode == .app {
-                    Picker("共享的应用", selection: $state.privateApp) {
-                        Text("选择应用").tag("")
-                        ForEach(Self.appChoices(state.privateApp), id: \.self) { Text($0).tag($0) }
+                if state.independent {
+                    LabeledContent("独立模式", value: state.independentApp.isEmpty ? "待选择应用" : state.independentApp)
+                    Text("共享范围已锁定。请在主面板或通用设置中选择目标应用，或切换模式。")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                } else {
+                    Picker("共享内容", selection: $state.captureMode) {
+                        Text("整个屏幕").tag(CaptureMode.screen)
+                        Text("隐私模式，仅共享一个应用").tag(CaptureMode.app)
                     }
+                    if state.captureMode == .app {
+                        Picker("共享的应用", selection: $state.privateApp) {
+                            Text("选择应用").tag("")
+                            ForEach(Self.appChoices(state.privateApp), id: \.self) { Text($0).tag($0) }
+                        }
+                    }
+                    Text(state.captureMode == .screen
+                         ? "共享画面包含当前显示器上的所有窗口。"
+                         : "只共享所选应用的窗口，其余画面会被遮挡。")
+                        .font(T.callout).foregroundStyle(P.ink2)
                 }
-                Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
-                Text(state.captureMode == .screen
-                     ? "Every window on the display you are using streams to the model while Freefall runs, plus your voice and the text of the app you are using."
-                     : "Only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only.")
-                    .font(T.callout).foregroundStyle(P.ink2)
+                Text(state.chineseSharing).font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.memoryEnabled {
                     Text(state.shownRecipients.isEmpty ? Disclosure.memoryLocal : Disclosure.memorySent)
                         .font(T.callout).foregroundStyle(P.ink2)

@@ -67,18 +67,20 @@ struct PopoverView: View {
 
     private var activity: some View {
         VStack(spacing: 0) {
-            if state.label == .paused {
+            if state.label == .paused || state.canContinue {
                 Divider().overlay(P.hairline)
                 HStack {
-                    Text(state.interruption ?? "任务已暂停").font(T.callout)
+                    Text(state.interruption ?? state.progressNote ?? "任务已暂停").font(T.callout)
                     Spacer()
-                    if state.interruption != nil && state.interruption != "手动停止" && state.current == nil {
+                    if state.canContinue {
                         Button("继续") {
-                            state.ask("请先检查当前屏幕，接着完成上一个未完成的任务，不要重复已完成的操作。若目标不明，请先询问我。")
+                            state.ask("继续")
                         }.buttonStyle(SecondaryButton())
                         .help("在当前会话发送新的继续请求，不会自动重放操作")
                     }
-                    Button("关闭") { state.label = .idle }.buttonStyle(LinkButton())
+                    if !state.canContinue {
+                        Button("关闭") { state.label = .idle }.buttonStyle(LinkButton())
+                    }
                 }.padding(12)
             }
             if let a = state.answer {
@@ -263,11 +265,14 @@ struct PopoverView: View {
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
-            ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
-            Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
-                 ? "演示模型只模拟或引导，不会实际点击。"
-                 : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
-                .animation(Theme.Motion.snappy, value: state.mode)
+            ModeSegments(state: state)
+            if state.independent { IndependentTargetPicker(state: state) }
+            if BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide {
+                Text("演示模型只模拟或引导，不会实际点击。").font(T.callout).foregroundStyle(P.ink2)
+            } else if !state.independent {
+                Text(state.mode.note).font(T.callout).foregroundStyle(P.ink2)
+                    .animation(Theme.Motion.snappy, value: state.mode)
+            }
         }
     }
 

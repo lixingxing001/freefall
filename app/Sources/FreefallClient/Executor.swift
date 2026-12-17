@@ -57,6 +57,20 @@ public final class Executor {
     public var mode: InputMode
     /// App name or bundle id to aim background input at; nil = the app under the point.
     public var targetApp: String?
+    // 只有独立模式才设置此值。重选目标不能继承上一应用的焦点、指针或按键状态。
+    public var independentTarget: ProcessIdentity? {
+        willSet {
+            guard independentTarget != newValue else { return }
+            releaseAll()
+            lastPID = nil
+            lastFocused = nil
+            lastPoint = nil
+            pointerWindow = nil
+        }
+    }
+    var independentWindows: (pid_t) -> [IndependentWindow] = IndependentWindow.visible
+    var pointerWindow: IndependentWindow?
+    public var independentPointer: CGPoint? { independentTarget == nil ? nil : lastPoint }
     public let poster: EventPoster
     public let clock: SessionClock
     public private(set) var held = HeldState()
@@ -229,6 +243,7 @@ public final class Executor {
     // MARK: - Target resolution
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
+        if independentTarget != nil { return verifiedIndependentPID }
         if let name = targetApp {
             return Apps.find(name)?.processIdentifier
         }
@@ -249,6 +264,10 @@ public final class Executor {
         defer { injected.end() }
         let selection = selectedAll
         selectedAll = nil
+        if independentTarget != nil, verifiedIndependentPID == nil {
+            releaseAll()
+            return ExecOutcome(ok: false, error: IndependentError.lost.rawValue, via: "none")
+        }
         // Guide never acts: refused before planning, so nothing is posted or held.
         if mode == .guide && !cmd.isGuideSafe {
             return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
@@ -290,8 +309,26 @@ public final class Executor {
             // (a wait plans a sleep, which the session runs off this queue).
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), cursor: cursor)
         case .dryRun:
+            if independentTarget != nil {
+                // 独立预演同样验证窗口和虚拟坐标，只写入内存记录器，即使传入了真实事件后端。
+                guard let pid = verifiedIndependentPID else { return ExecOutcome(ok: false, error: IndependentError.lost.rawValue, via: "none") }
+                do {
+                    let (events, window) = try independentPlan(planned, pid: pid)
+                    for event in events {
+                        try (poster as? RecordingPoster)?.post(event, to: .process(pid))
+                        if event.usesPointer, let x = event.x, let y = event.y {
+                            lastPoint = CGPoint(x: x, y: y)
+                            pointerWindow = window
+                        }
+                    }
+                } catch {
+                    releaseAll()
+                    return ExecOutcome(ok: false, error: (error as? IndependentError)?.rawValue ?? IndependentError.refused.rawValue, via: "none")
+                }
+            } else {
+                for e in planned { try? poster.post(e, to: .system) }
+            }
             held = planHeld
-            for e in planned { try? poster.post(e, to: .system) }
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
@@ -365,7 +402,14 @@ public final class Executor {
     /// (Private Drive: the shared app's pid).
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil, beforeKey: (() -> Bool)? = nil) throws {
         do {
-            for e in evs {
+            let route: ([OSEvent], IndependentWindow?)
+            if independentTarget != nil {
+                guard case .process(let pid) = target, verifiedIndependentPID == pid else { throw IndependentError.lost }
+                route = try independentPlan(evs, pid: pid)
+            } else {
+                route = (evs, nil)
+            }
+            for e in route.0 {
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
                 // Lock, log out and Force Quit chords reach loginwindow even when
                 // posted to one process: never, in any acting mode, however the
@@ -377,7 +421,12 @@ public final class Executor {
                 if e.kind == .unicode, shortcutModifierHeld || e.flags & Self.shortcutFlags != 0 {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
-                try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
+                if independentTarget != nil {
+                    guard case .process(let pid) = target else { throw IndependentError.lost }
+                    try postIndependent(e, pid: pid, window: route.1)
+                } else {
+                    try poster.post(e, to: Self.isKey(e) ? keysTo ?? target : target)
+                }
                 if e.kind != .sleep { postedCount += 1 }
                 let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                 // Track only events actually posted, including partial chords and drags.
@@ -413,12 +462,16 @@ public final class Executor {
         case .inspect:
             guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
             let node = AXNode.application(pid: pid).element(at: p)
+            if independentTarget != nil, let node, node.pid != pid { return fail(IndependentError.refused.rawValue) }
             return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
         default:
             break
         }
 
-        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        guard let pid = targetPID(at: cursor) else {
+            if independentTarget != nil { releaseAll(); return fail(IndependentError.lost.rawValue) }
+            return fail("no_target_app")
+        }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
@@ -429,8 +482,9 @@ public final class Executor {
         }
         let app = AXNode.application(pid: pid)
 
-        // AX first.
-        switch preferAX ? cmd : .wait(ms: 0) {
+        // 独立模式的坐标点击必须走窗口约束路径，避免 AX 命中另一个窗口的父控件。
+        let directPointer = independentTarget != nil && planned.contains(where: { $0.usesPointer })
+        switch preferAX && !directPointer ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
             if let p = cursor, let hit = app.elementOrDeepest(at: p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
@@ -457,13 +511,15 @@ public final class Executor {
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
+        } catch let error as IndependentError {
+            return fail(error.rawValue)
         } catch let refused as RefusedKeys {
             return fail(refused.message)
         } catch {
             return fail("\(error)")
         }
         var observed: [String: String] = ["pid": String(pid)]
-        if let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
+        if independentTarget == nil, let f = app.focused { observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a }) }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
@@ -626,7 +682,7 @@ public final class Executor {
 
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
+        let candidates = [app.focused, independentTarget == nil ? lastFocused : nil].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
         guard let node = candidates.first else { return nil }
         return axType(text, field: AXTextField(node), planned: planned)
     }
@@ -665,7 +721,7 @@ public final class Executor {
 
     /// Return confirms and Escape cancels the focused element when it supports it.
     func axPress(_ key: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
-        guard let f = app.focused else { return nil }
+        guard let f = app.focused, independentTarget == nil || f.pid == verifiedIndependentPID else { return nil }
         let action: String
         switch key {
         case "return": action = kAXConfirmAction
@@ -754,6 +810,15 @@ public final class Executor {
     /// reports only the opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        // 目标已经运行。即使 open 命中该应用，也不能交由系统重新打开或激活窗口。
+        if independentTarget != nil {
+            guard let pid = verifiedIndependentPID else { return fail(IndependentError.lost.rawValue) }
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  [app.localizedName, app.bundleIdentifier, app.executableURL?.lastPathComponent]
+                    .compactMap({ $0 }).contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
+            else { return fail("independent_open_refused") }
+            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), observed: ["open": "app"])
+        }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
         let target: OpenTarget
@@ -833,6 +898,7 @@ public final class Executor {
     public func copyPicture(_ png: Data?) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         if mode == .guide { return fail(Self.guideRefusal) }
+        if independentTarget != nil { return fail(IndependentError.refused.rawValue) }
         guard let png, !png.isEmpty, png.count <= Self.maxClipboardPNG,
               png.starts(with: [0x89, 0x50, 0x4E, 0x47]) else { return fail("bad_command: copy came without a picture") }
         if mode == .dryRun {
@@ -871,7 +937,17 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        let pid: pid_t
+        if independentTarget != nil {
+            guard let verified = verifiedIndependentPID else {
+                releaseAll()
+                return fail(IndependentError.lost.rawValue)
+            }
+            pid = verified
+        } else {
+            guard let name = targetApp, let found = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+            pid = found
+        }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
@@ -882,6 +958,13 @@ public final class Executor {
             var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)
             if now.frame.count == 4 { out.area = CGRect(x: now.frame[0], y: now.frame[1], width: now.frame[2], height: now.frame[3]) }
             return out
+        }
+        if independentTarget != nil {
+            guard verifiedIndependentPID == pid else { return fail(IndependentError.lost.rawValue) }
+            guard let center, independentWindows(pid).contains(where: { $0.bounds.contains(center) }) else {
+                return fail(IndependentError.outside.rawValue)
+            }
+            if !held.isEmpty { releaseAll(); return fail(IndependentError.refused.rawValue) }
         }
         if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
         if mode == .dryRun {
@@ -927,6 +1010,14 @@ public final class Executor {
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
+                return out
+            }
+            // 对明确指定的控件，不允许插入到用户刚切换到的其他文本框。
+            if independentTarget != nil {
+                guard verifiedIndependentPID == pid, node.pid == pid, focus(),
+                      let current = app.focused, current.pid == pid, CFEqual(current.element, node.element),
+                      let out = axType(text, field: AXTextField(node), planned: [])
+                else { return fail(IndependentError.refused.rawValue) }
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
@@ -1001,6 +1092,15 @@ public final class Executor {
         // goes back to where it went down before it is let go.
         let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
         pressedAt = nil
+        if independentTarget != nil {
+            // 应用退出、PID 被复用或窗口消失后，绝不向新的目标发送补偿事件。
+            if mode == .background, let pid = verifiedIndependentPID, pid == lastPID {
+                for e in evs { try? postIndependent(e, pid: pid, window: pointerWindow) }
+            }
+            lastPoint = nil
+            pointerWindow = nil
+            return names
+        }
         switch mode {
         case .dryRun, .guide: break
         case .drive:

@@ -1,3 +1,4 @@
+import AppKit
 import FreefallClient
 import FreefallCore
 import SwiftUI
@@ -30,37 +31,111 @@ struct Keycap: View {
     }
 }
 
-/// Dry-run | Background | Drive | Guide, styled like the mock (white selected segment on a sunken track).
+/// 独立模式沿用后台输入协议，但界面只高亮用户真正选择的那一项。
 struct ModeSegments: View {
     @Binding var mode: InputMode
-    var driveAllowed: Bool
+    let driveAllowed: Bool
+    private let independent: Bool
+    private let chooseIndependent: (() -> Void)?
+
+    // 保留只有四个协议模式的预览与测试入口。
+    init(mode: Binding<InputMode>, driveAllowed: Bool) {
+        _mode = mode
+        self.driveAllowed = driveAllowed
+        independent = false
+        chooseIndependent = nil
+    }
+
+    init(state: AppState) {
+        _mode = Binding(get: { state.mode }, set: { state.selectRegular($0) })
+        driveAllowed = state.driveConsent
+        independent = state.independent
+        chooseIndependent = {
+            if !state.independent { state.selectIndependent("") }
+        }
+    }
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(InputMode.allCases, id: \.self) { m in
-                let disabled = m == .drive && !driveAllowed
-                Button { if !disabled { mode = m } } label: {
-                    Text(m.title)
-                        .font(.system(size: 12, weight: mode == m ? .semibold : .regular))
-                        .foregroundStyle(disabled ? P.ink3 : P.ink)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 24)
-                        .background {
-                            if mode == m {
-                                RoundedRectangle(cornerRadius: Theme.Radius.segment).fill(P.surface)
-                                    .shadow(color: .black.opacity(0.08), radius: 1.5, y: 1)
-                            }
-                        }
-                        .contentShape(Rectangle())
+                let blocked = m == .drive && !driveAllowed
+                segment(m.title, selected: !independent && mode == m, blocked: blocked,
+                        hint: blocked ? "请先在设置的安全选项中允许接管" : m.note) { mode = m }
+                if m == .background, let chooseIndependent {
+                    segment("独立", selected: independent, hint: "锁定一个应用，用虚拟指针操作，保留你的鼠标控制权。",
+                            action: chooseIndependent)
                 }
-                .buttonStyle(.plain)
-                .help(disabled ? "请先在设置的安全选项中允许接管" : m.note)
-                .accessibilityLabel(m.title)
-                .accessibilityAddTraits(mode == m ? .isSelected : [])
             }
         }
         .padding(2)
         .background(RoundedRectangle(cornerRadius: 9).fill(P.surfaceSunken))
         .animation(Theme.Motion.snappy, value: mode)
+        .animation(Theme.Motion.snappy, value: independent)
+    }
+
+    private func segment(_ title: String, selected: Bool, blocked: Bool = false,
+                         hint: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                .foregroundStyle(blocked ? P.ink3 : P.ink)
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: Theme.Radius.segment).fill(P.surface)
+                            .shadow(color: .black.opacity(0.08), radius: 1.5, y: 1)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(blocked)
+        .help(hint)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// 主面板和通用设置共用同一份目标选择逻辑。刷新列表不会自动选中或更换目标。
+struct IndependentTargetPicker: View {
+    @ObservedObject var state: AppState
+    @ViewState private var apps: [String] = []
+
+    private func refresh() {
+        apps = AppState.shareableApps()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text("目标应用").font(T.callout).foregroundStyle(P.ink2)
+                Picker("目标应用", selection: Binding(get: { state.independentApp }, set: { state.selectIndependent($0) })) {
+                    Text("选择运行中的应用").tag("")
+                    if !state.independentApp.isEmpty && !apps.contains(state.independentApp) {
+                        Text(state.independentApp).tag(state.independentApp)
+                    }
+                    ForEach(apps, id: \.self) { name in Text(name).tag(name) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("独立控制的目标应用")
+                Button("刷新", action: refresh)
+                    .buttonStyle(LinkButton())
+                    .help("重新列出正在运行的应用")
+            }
+            if !state.independentApp.isEmpty && !state.independentReady {
+                Text("目标应用不可用，请打开后刷新或重新选择。")
+                    .font(T.callout).foregroundStyle(P.hold)
+            }
+            Text("共享所选应用的可见窗口。可在其他应用使用键鼠，请勿同时操作目标窗口。部分画布不支持后台拖动。默认最多 18 轮，可能增加模型费用。")
+                .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { refresh() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refresh() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refresh() }
     }
 }
 
@@ -76,7 +151,7 @@ extension InputMode {
     var note: String {
         switch self {
         case .dryRun: return "仅预演操作步骤，不会实际点击。"
-        case .background: return "在后台操作应用，不移动你的鼠标。"
+        case .background: return "后台操作不移动你的鼠标。默认最多 18 轮，可能增加模型费用。"
         case .drive: return "使用真实鼠标和键盘。移动鼠标可接管，连按两次 Esc 停止。"
         case .guide: return "在屏幕上标注并讲解，由你完成操作。"
         }

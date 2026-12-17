@@ -18,6 +18,47 @@ import SwiftUI
 //                                     every onboarding screen to PNG (ImageRenderer, light
 //                                     and dark); needs no visible screen
 
+/// 允许用户点入输入框，单纯更新进度或呈现回复时保持原应用的键盘焦点。
+final class CompactPanel: NSPanel, NSWindowDelegate {
+    var hideBar: () -> Void = {}
+    private var content = NSSize(width: CompactBar.width, height: 108)
+    private var moved: DispatchWorkItem?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+           event.keyCode == UInt16(kVK_ANSI_W) {
+            hideBar()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// 固定上沿向下展开，避免答复的出现使输入区域跳动。
+    func fit(_ size: CGSize? = nil) {
+        if let size, size.width > 0, size.height > 0 {
+            content = NSSize(width: ceil(size.width), height: ceil(size.height))
+        }
+        guard let screen = screen ?? NSScreen.main else { return }
+        let desired = CGRect(x: frame.minX, y: frame.maxY - content.height,
+                             width: content.width, height: content.height)
+        let inside = CommandBox.clamped(desired, to: screen.visibleFrame)
+        if frame != inside { setFrame(inside, display: true) }
+    }
+
+    /// 跨屏拖动期间不把窗口拉回旧显示器。拖动停止后再校正边缘。
+    func windowDidMove(_ notification: Notification) {
+        moved?.cancel()
+        let adjustment = DispatchWorkItem { [weak self] in self?.fit() }
+        moved = adjustment
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: adjustment)
+    }
+
+    @objc func screenChanged(_ notification: Notification) { fit() }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let state = AppState.shared
     var statusItem: NSStatusItem?
@@ -28,6 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var openHotkey: Hotkey?
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
+    private var compactPanel: CompactPanel?
+    private var wantsCompact = false
+    private var driveObserver: AnyCancellable?
     private var indicatorObserver: AnyCancellable?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "检查更新…" or turns on the daily check.
@@ -88,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
 
         state.overlay.model.visible = state.showBuddy
-        state.overlay.model.followPointer = state.followCursor
+        state.overlay.model.followPointer = state.followCursor && !state.independent
         state.overlay.show()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
@@ -100,6 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
             self.show("disclosure")
         }
+
+        state.didSubmit = { [weak self] in self?.showSubmittedTask() }
+        // 用户的隐藏选择与接管时暂避分开，任务结束不会让手动关闭的小窗重新出现。
+        driveObserver = state.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .map { [weak self] _ in self?.driving ?? false }
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.refreshCompactVisibility() }
 
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
@@ -113,6 +165,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             state.pickFirstModel {}
             show("onboarding")
         } else {
+            wantsCompact = true
+            refreshCompactVisibility()
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
                 if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
@@ -137,20 +191,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return false
     }
 
-    /// The command box: the popover under the menu-bar icon when the icon is
-    /// on screen and clear of the notch, else a floating window (CommandBox).
-    func openCommandBox() {
-        NSApp.activate(ignoringOtherApps: true)
-        showCommandBox()
+    /// 接管使用真实指针。任务执行时让小窗完全离开桌面，不修改点击保护。
+    private var driving: Bool {
+        state.effectiveMode == .drive && (state.requestPending || state.label == .thinking ||
+            state.label == .working || state.label == .waiting ||
+            (state.current != nil && state.label != .paused))
     }
 
-    /// The menu-bar click and the open shortcut both come here. The popover
-    /// is sized for the screen of the icon before it is shown, and checked
-    /// once shown: if any of it is outside that screen's visible frame
-    /// (under the menu bar, behind the notch, past an edge), the floating
-    /// window opens on that screen instead (public #1007, #854).
-    func showCommandBox() {
-        guard !popover.isShown else { return }
+    private func makeCompactPanel() -> CompactPanel? {
+        guard let visible = CommandBox.visibleFrame(at: NSEvent.mouseLocation,
+            screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }) else { return nil }
+        let initial = CGRect(x: visible.maxX - CompactBar.width - 18, y: visible.maxY - 126,
+                             width: CompactBar.width, height: 108)
+        let panel = CompactPanel(contentRect: CommandBox.clamped(initial, to: visible),
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
+        panel.delegate = panel
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.setAccessibilityLabel("Freefall 悬浮指令栏")
+        panel.hideBar = { [weak self] in self?.hideCompact() }
+        let bar = CompactBar(state: state,
+            openSettings: { [weak self] in self?.show("settings") },
+            openHistory: { [weak self] in self?.show("history") },
+            openFull: { [weak self] in self?.openFullCommandBox() },
+            hide: panel.hideBar)
+            .onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak panel] size in
+                DispatchQueue.main.async { panel?.fit(size) }
+            }
+        let hosting = NSHostingController(rootView: bar)
+        // 高度由最外层视图的实际排版决定，不让 AppKit 同时从下沿调整窗口。
+        hosting.sizingOptions = []
+        panel.contentViewController = hosting
+        NotificationCenter.default.addObserver(panel, selector: #selector(CompactPanel.screenChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        return panel
+    }
+
+    private func refreshCompactVisibility() {
+        guard wantsCompact, !driving, !popover.isShown, commandPanel?.isVisible != true,
+              windows["onboarding"]?.isVisible != true else {
+            if compactPanel?.isVisible == true { compactPanel?.orderOut(nil) }
+            return
+        }
+        if compactPanel == nil { compactPanel = makeCompactPanel() }
+        guard let panel = compactPanel, !panel.isVisible else { return }
+        panel.fit()
+        panel.orderFrontRegardless()
+    }
+
+    private func hideCompact() {
+        wantsCompact = false
+        compactPanel?.orderOut(nil)
+    }
+
+    /// 菜单栏或打开快捷键明确请求输入，才让小窗成为键盘目标。
+    @objc func openCommandBox() {
+        guard state.onboarded else { show("onboarding"); return }
+        popover.performClose(nil)
+        commandPanel?.close()
+        wantsCompact = true
+        refreshCompactVisibility()
+        guard let panel = compactPanel, panel.isVisible else { return }
+        panel.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak panel] in
+            guard panel?.isKeyWindow == true else { return }
+            NotificationCenter.default.post(name: CompactBar.focusRequest, object: nil)
+        }
+    }
+
+    private func showSubmittedTask() {
+        guard state.onboarded, windows["onboarding"]?.isVisible != true else { return }
+        let returnFocus = NSApp.isActive &&
+            (popover.isShown || commandPanel?.isKeyWindow == true || compactPanel?.isKeyWindow == true)
+        popover.performClose(nil)
+        commandPanel?.close()
+        if compactPanel?.isKeyWindow == true {
+            compactPanel?.makeFirstResponder(nil)
+            compactPanel?.orderOut(nil)
+        }
+        if returnFocus { NSApp.deactivate() }
+        wantsCompact = true
+        refreshCompactVisibility()
+    }
+
+    /// 完整面板仅从菜单主动打开。保留原先对刘海和窄屏的处理。
+    @objc func openFullCommandBox() {
+        guard !popover.isShown, !driving else { return }
+        compactPanel?.orderOut(nil)
+        NSApp.activate(ignoringOtherApps: true)
         if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
             p.makeKeyAndOrderFront(nil)
             return
@@ -188,6 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         popoverWatch.forEach(NotificationCenter.default.removeObserver)
         popoverWatch = []
+        DispatchQueue.main.async { [weak self] in self?.refreshCompactVisibility() }
     }
 
     /// The popover's content (the box under its arrow) must lie inside the
@@ -267,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     // Only this window's close: a replaced window's close must not drop the new one's watch.
                     guard let self, (note.object as? NSWindow) === self.commandPanel else { return }
                     self.stopPanelWatch()
+                    DispatchQueue.main.async { [weak self] in self?.refreshCompactVisibility() }
                 }
             },
         ]
@@ -357,12 +493,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             statusMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
             return
         }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else if let p = commandPanel, p.isVisible {
-            p.close()
+        if driving {
+            statusMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+        } else if compactPanel?.isVisible == true && compactPanel?.isKeyWindow == true {
+            hideCompact()
         } else {
-            showCommandBox()
+            openCommandBox()
         }
     }
 
@@ -370,6 +506,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func statusMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
+        if state.requestPending || state.current != nil || state.menuBarActivity.isActive {
+            m.addItem(withTitle: "停止任务", action: #selector(stopTask), keyEquivalent: "").target = self
+        }
+        if !driving {
+            if compactPanel?.isVisible == true {
+                m.addItem(withTitle: "隐藏悬浮栏", action: #selector(hideBarFromMenu), keyEquivalent: "").target = self
+            } else {
+                m.addItem(withTitle: "打开悬浮栏", action: #selector(openCommandBox), keyEquivalent: "").target = self
+            }
+            m.addItem(withTitle: "打开完整面板", action: #selector(openFullCommandBox), keyEquivalent: "").target = self
+        }
+        m.addItem(.separator())
         if let u = updates {
             let check = NSMenuItem(title: u.menuTitle, action: #selector(UpdateController.menuAction), keyEquivalent: "")
             check.target = u
@@ -390,6 +538,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return m
     }
 
+    @objc func hideBarFromMenu() { hideCompact() }
+    @objc func stopTask() { state.stop() }
     @objc func openSettingsWindow() { show("settings") }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
@@ -408,6 +558,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let w = AppWindows.make(name, state: state) { [weak self] in
             self?.windows[name]?.close()
+            if name == "onboarding", self?.state.onboarded == true {
+                self?.wantsCompact = true
+                self?.refreshCompactVisibility()
+            }
             if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
         }
         w.isReleasedWhenClosed = false

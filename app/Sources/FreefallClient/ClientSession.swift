@@ -14,6 +14,8 @@ public struct SessionConfig {
     /// the brain's own settings decide and this client can only be stricter.
     public var ownerToken: String?
     public var targetApp: String?
+    /// 独立模式锁定进程实例。名称仅供显示，不得据此切换到同名应用。
+    public var independentTarget: ProcessIdentity?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
     /// Ask before sending, deleting, paying or entering credentials. Off: ask
@@ -41,7 +43,9 @@ public struct SessionConfig {
     public var interruptOnUserInput: Bool? = nil
     /// Guide never acts, so the user's own clicks (following the pointer)
     /// never stop it.
-    public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background && mode != .guide) }
+    public var interruptsOnInput: Bool {
+        independentTarget == nil && (interruptOnUserInput ?? (mode != .background && mode != .guide))
+    }
     /// How much pointer motion counts as a takeover (Settings > Safety).
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
@@ -157,7 +161,7 @@ public final class ClientSession {
     private let generationLock = NSLock()
 
     func backend(for command: WireCommand) -> Executor? {
-        guard !stopped else { return nil }
+        guard !stopped, independentReady else { return nil }
         if command.mode == InputMode.dryRun.rawValue { return simulation }
         guard command.mode == config.mode.rawValue,
               config.mode != .drive || config.driveConsent else { return nil }
@@ -194,7 +198,7 @@ public final class ClientSession {
     /// run. With an owner token only once the brain proved it; a brain the
     /// user chose (no token) as before, though capture still waits for
     /// session.created.
-    var mayTalk: Bool { brainVerified || config.ownerToken == nil }
+    var mayTalk: Bool { !independentEnded && (brainVerified || config.ownerToken == nil) }
 
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
@@ -214,6 +218,8 @@ public final class ClientSession {
         speakLive = config.speakLive
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
+        executor.independentTarget = config.independentTarget
+        simulation.independentTarget = config.independentTarget
         executor.restrictClicksToTarget = config.captureMode.restrictsClicks(targetApp: config.targetApp)
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
@@ -235,8 +241,13 @@ public final class ClientSession {
         // Private Drive types only while the app capture is bound to is in front.
         executor.boundTarget = { [weak self] in
             guard let self, self.config.isPrivate else { return nil }
+            if let target = self.config.independentTarget {
+                guard let c = self.capturer, !c.stopped, c.independentTarget == target else { return nil }
+            }
             return self.capturer?.bound
         }
+        simulation.boundTarget = executor.boundTarget
+        simulation.targetAlive = { [weak self] id in self?.executor.targetAlive(id) ?? false }
         simulation.targetBrowser = browser
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
@@ -264,6 +275,8 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.independentTarget != nil { c.append("independent.v1") }
+        else if config.mode == .background { c.append("extended-background.v1") }
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
@@ -273,7 +286,30 @@ public final class ClientSession {
 
     // MARK: - Lifecycle
 
+    // 捕获启动前可以排队用户的请求，但不允许读取其他窗口、回传桌面状态或执行指令。
+    // 已绑定的进程一旦退出，整个会话作废。按名称重试可能命中另一个进程。
+    private var independentEnded = false
+    var independentReady: Bool {
+        guard let target = config.independentTarget else { return true }
+        return !stopped && !independentEnded && config.isPrivate && config.captureEnabled
+            && executor.independentTarget == target && executor.verifiedIndependentPID == target.pid
+    }
+
+    private func endIndependent(_ reason: String = IndependentError.lost.rawValue) {
+        guard config.independentTarget != nil, !independentEnded else { return }
+        close()
+        events.disconnected(reason)
+    }
+
     public func start() {
+        if let target = config.independentTarget {
+            guard config.isPrivate, config.captureEnabled, config.mode == .background || config.mode == .dryRun,
+                  target.pid > 0, target.pid != executor.ownPID else {
+                endIndependent(IndependentError.refused.rawValue)
+                return
+            }
+            guard executor.targetAlive(target) else { endIndependent(); return }
+        }
         KeyboardLayout.shared.warmUp()
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
@@ -327,6 +363,7 @@ public final class ClientSession {
     }
 
     public func close() {
+        if config.independentTarget != nil { independentEnded = true }
         stopped = true
         connection.onEvent = nil
         connection.onOpen = nil
@@ -351,7 +388,7 @@ public final class ClientSession {
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
-            o["drive_consent"] = .bool(config.driveConsent)
+            o["drive_consent"] = .bool(config.independentTarget == nil && config.driveConsent)
             if let token = config.ownerToken {
                 // Prove the token without sending it, and ask the brain to prove it too.
                 let nonce = BrainLaunch.newOwnerToken()
@@ -406,10 +443,11 @@ public final class ClientSession {
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
+        let c = ScreenCapturer(options: configCapture(), clock: clock, independentTarget: config.independentTarget) { [weak self] f in
             DispatchQueue.main.async {
-                self?.noteScreenFrame()
-                self?.sendFrame(f)
+                guard let self, self.independentReady else { return }
+                self.noteScreenFrame()
+                self.sendFrame(f)
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
@@ -425,6 +463,10 @@ public final class ClientSession {
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
                 self?.events.log(e)
+                if self?.config.independentTarget != nil, e.hasPrefix("capture stopped:") {
+                    self?.endIndependent()
+                    return
+                }
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
                     self?.overlay?.model.showError("Allow Accessibility to share the screen")
@@ -451,6 +493,10 @@ public final class ClientSession {
     func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
         guard capturer === source, !source.stopped else { return }
         capturing = false
+        if let target = config.independentTarget, !executor.targetAlive(target) {
+            endIndependent()
+            return
+        }
         let cause = error as NSError
         let message: String
         if !permitted {
@@ -466,6 +512,7 @@ public final class ClientSession {
         lastCaptureFailure = message
         overlay?.model.showError(message)
         events.error(ErrorEvent(code: "capture_start", message: message))
+        if config.independentTarget != nil { endIndependent("independent_capture_unavailable") }
     }
 
     /// False when target-app capture refused (app not on screen yet) or the
@@ -477,7 +524,7 @@ public final class ClientSession {
     /// session started, or the user switches Space, try capture again. Each
     /// start() binds to the new process instance (pid + start time) from scratch.
     func watchTargetApp() {
-        guard config.isPrivate, appObservers.isEmpty else { return }
+        guard config.independentTarget == nil, config.isPrivate, appObservers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -495,6 +542,13 @@ public final class ClientSession {
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
+        if config.independentTarget != nil {
+            o.mode = .app
+            o.targetApp = config.targetApp
+            o.includeOwnWindows = false
+            o.cropToTarget = true
+            return o
+        }
         if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
@@ -510,6 +564,7 @@ public final class ClientSession {
     }
 
     public func resumeInput() {
+        guard !independentEnded else { return }
         stopped = false
         tap?.resetKillSwitch()
     }
@@ -596,7 +651,11 @@ public final class ClientSession {
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
         talk.end()
-        let p = Displays.pointer
+        guard independentReady else {
+            send(EventType.inputAudioEnd, [String: String]())
+            return
+        }
+        let p = sessionPointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
 
@@ -627,6 +686,9 @@ public final class ClientSession {
     var targetFrontmostCheck: (() -> Bool)?
 
     func targetFrontmost() -> Bool {
+        if let target = config.independentTarget {
+            return independentReady && Apps.frontmost?.processIdentifier == target.pid
+        }
         if let check = targetFrontmostCheck { return check() }
         guard let t = config.targetApp, let pid = Apps.find(t)?.processIdentifier else { return false }
         return Apps.frontmost?.processIdentifier == pid
@@ -643,8 +705,7 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
-        stopped = false
-        tap?.resetKillSwitch()
+        resumeInput()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
@@ -654,6 +715,7 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
+        guard independentReady else { return }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -666,7 +728,7 @@ public final class ClientSession {
             let (name, els) = AXSearch.elements(of: app, mapping: mapping)
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.independentReady else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
@@ -680,6 +742,7 @@ public final class ClientSession {
     /// With no active display (screen locked and asleep, or a headless
     /// machine) they take a fixed 1440 x 900 point shape instead.
     func startBlankFrames() {
+        guard config.independentTarget == nil else { return }
         let display = Displays.all().first
             ?? DisplayGeometry(id: CGMainDisplayID(), x: 0, y: 0, widthPt: 1440, heightPt: 900, scale: 2)
         let map = Displays.mapping(for: display)
@@ -707,7 +770,8 @@ public final class ClientSession {
     }
 
     func sendFrame(_ f: CapturedFrame) {
-        guard connection.isOpen, mayTalk else { return }
+        guard connection.isOpen, mayTalk, independentReady else { return }
+        if config.independentTarget != nil, (f.windows ?? 0) < 1 { return }
         lastCaptureFailure = nil
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
@@ -738,7 +802,7 @@ public final class ClientSession {
     /// of the process instance the capture is bound to). One read at a time;
     /// the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
-        guard config.targetApp != nil, !stopped else { return }
+        guard config.targetApp != nil, !stopped, independentReady else { return }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
@@ -767,7 +831,8 @@ public final class ClientSession {
     }
 
     func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
-        guard connection.isOpen else { return }
+        guard connection.isOpen, independentReady else { return }
+        if let id = config.independentTarget, entries.contains(where: { $0.snapshot.pid != id.pid }) { return }
         let size = [mapping.shotW, mapping.shotH]
         if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
@@ -841,12 +906,31 @@ public final class ClientSession {
         publishState(force: true)
     }
 
+    // 语音即时指令、绘图和状态使用同一虚拟指针，首次移动前取捕获区域中心。
+    var sessionPointer: CGPoint {
+        guard config.independentTarget != nil else { return Displays.pointer }
+        let active = config.mode == .dryRun ? simulation : executor
+        if let point = active.independentPointer { return point }
+        let d = latest?.display ?? Displays.geometry(for: config.capture.displayID)
+        return CGPoint(x: d.x + d.widthPt / 2, y: d.y + d.heightPt / 2)
+    }
+
     func publishState(force: Bool = false) {
-        guard mayTalk else { return }
-        let front = Apps.frontmost
-        let p = Displays.pointer
+        guard mayTalk, !independentEnded else { return }
+        if let id = config.independentTarget {
+            guard executor.targetAlive(id), capturer?.stopped != true,
+                  capturer?.bound == nil || capturer?.bound == id else {
+                endIndependent()
+                return
+            }
+            guard independentReady else { return }
+        }
         guard !busy || force else { return }
-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let front = Apps.frontmost
+        let p = sessionPointer
+        let targetPID = config.independentTarget?.pid ?? config.targetApp.flatMap { t in
+            capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier
+        }
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
         // What Space or Return would press, for the brain's safety gate: read
@@ -863,9 +947,11 @@ public final class ClientSession {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.readingFocus = false
+                    guard self.independentReady else { return }
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
                 }
             }
         }
@@ -885,11 +971,11 @@ public final class ClientSession {
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
-        guard coarse != lastState else { return }
+        guard coarse != lastState, independentReady else { return }
         lastState = coarse
         var data = (try? JSONValue.from(s)) ?? [:]
         if case .object(var o) = data {
-            o["drive_consent"] = .bool(config.driveConsent)
+            o["drive_consent"] = .bool(config.independentTarget == nil && config.driveConsent)
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.clientState, session: sessionID, ts: clock.now(), data: data))
@@ -900,7 +986,7 @@ public final class ClientSession {
     func handle(_ env: Envelope) {
         // Before the brain is verified only session.created counts: no
         // command, AX query or confirmation from it runs.
-        guard mayTalk || env.type == EventType.sessionCreated else { return }
+        guard !independentEnded, mayTalk || env.type == EventType.sessionCreated else { return }
         switch env.type {
         case EventType.sessionCreated:
             guard !brainVerified else { return }  // one per session
@@ -1057,6 +1143,7 @@ public final class ClientSession {
     /// Where ink may land: the target app's windows (the process the capture
     /// is bound to), else the frame's area. Global points.
     func inkClip(_ m: Mapping?) -> [CGRect]? {
+        guard independentReady else { return [] }
         if config.targetApp != nil {
             guard let pid = capturer?.bound?.pid else { return m.map { [Self.area($0)] } ?? [] }
             return ScreenCapturer.windowBounds(pid: pid).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
@@ -1144,7 +1231,7 @@ public final class ClientSession {
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
         }
-        let pointer = Displays.pointer
+        let pointer = sessionPointer
         let displays = Displays.all()
         var guess = pointer
         if let e = element {
@@ -1171,8 +1258,9 @@ public final class ClientSession {
             // The window it sits on (it follows that window), and that app's
             // password fields: frames only, never values, never sent.
             guard let self else { return }
-            let pid = target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
-            let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, element == nil)
+            let locked = self.config.independentTarget
+            let pid = locked?.pid ?? target.flatMap { Apps.find($0)?.processIdentifier } ?? element?.node.pid
+            let found = free ? (window: nil, fields: []) : self.drawLookup(center, pid, locked == nil && element == nil)
             let win = found.window
             let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
             DispatchQueue.main.async {
@@ -1216,6 +1304,10 @@ public final class ClientSession {
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
+        guard independentReady else {
+            finish(cmd, ExecOutcome(ok: false, error: IndependentError.lost.rawValue, via: "none"))
+            return
+        }
         // An Insert's `type` line, checked before any backend is picked.
         if insertPending, case .type? = CommandParser.parse(cmd.line)?.command {
             insertPending = false

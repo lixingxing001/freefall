@@ -2,11 +2,20 @@
 
 基于 Freefall 0.3.0。上游提交为 8fc22dd0255aebf05d1aa777dd2920ebdcdd472a。
 
+## 悬浮栏和独立控制
+
+- 启动后在右上角显示指令栏。拖动顶部共享提示可以挪动它。输入后按回车，下方显示当前步骤、耗时和停止按钮。回复卡片可以单独关闭。更多菜单可以打开设置、历史和完整面板。
+- 点击叉号或在小窗按 Command + W 只隐藏界面。点击菜单栏图标或使用打开快捷键重新显示。接管模式执行时悬浮栏会临时隐藏，避免挡住真实鼠标。菜单栏右键仍可停止任务，也可连按两次 Esc。
+- 点击左上角模式名称，选择「独立」，再选择已运行且窗口未最小化的应用。此模式只捕获目标应用窗口，使用进程定向输入和虚拟指针。独立模式不调用全局鼠标输入，不允许直接打开其他应用。请先用普通后台模式打开所需应用。
+- 目标按进程号和启动时间校验。进程退出或重启需要重新选择。首帧等待超时会丢弃待发送的请求，迟到的画面不会恢复已取消的任务。切换模式会断开旧会话，退出独立模式后恢复上一次常规共享范围。
+- 用户可在其他应用使用键鼠。独立模式不提供虚拟桌面，同进程的窗口共享应用状态。请勿同时编辑目标窗口。部分画布、键盘快捷键和弹窗不响应后台事件，投递成功也不能保证应用已生效。
+- 新版 macOS 客户端与配套服务协商后，后台及独立模式默认上限由 6 轮调至 18 轮，可能增加模型耗时和费用。显式 max_turns、任务时限、重复操作检测和安全确认仍有效。使用旧服务时沿用旧限制。
+
 ## 操作
 
 - 后台模式适用于支持后台操作的程序。接管模式会移动真实指针。模拟模式只预演。
 - 接管时，用户操作仍会中断执行。连按两次 Esc 紧急停止。标准模式忽略连续相同坐标的重复通知。遇到硬件轻微漂移，可以在设置的安全页选择防抖。
-- 面板展示本机检测到的接管原因。被输入中断后，点击继续会向当前会话发起新请求，请模型先检查屏幕。模型可能遗漏上下文，涉及付款、发送或删除时请先核实结果。
+- 面板展示本机检测到的接管原因。在当前会话因轮数上限或接管而停止、仍有明确文字目标时，可点击继续。继续会带原始目标发起新请求，请模型先检查画面。手动停止和更换目标会清除续做信息。模型可能遗漏上下文，涉及付款、发送或删除时请先核实结果。
 - 可用中文短句包括“往下滑”“向上滚动”“下一个标签页”“放大”“缩小”。快捷指令沿用原有的模式和安全检查。复合句由模型处理。
 - 设置中可选择中文识别。语音转写需要可用的识别服务，实时语音需要兼容的实时模型和密钥。界面主要区域已汉化，部分引导、诊断和第三方消息保留原文。
 
@@ -20,13 +29,14 @@
 
 ~~~sh
 swift build -c release --product FreefallApp
-swift test --filter 'SessionCleanupTests|PointerToleranceTests|PlanningTakeoverTests|TaskBookTests|LiveReconnectFailureTests|SafetyTests|HistoryViewTests'
+swift test --filter 'Independent|CompanionRecoveryTests|InputReadinessAppTests|SessionCleanupTests|PointerToleranceTests|PlanningTakeoverTests|TaskBookTests|LiveReconnectFailureTests|SafetyTests|HistoryViewTests'
 ~~~
 
 在安装好项目依赖的仓库根目录运行以下命令。
 
 ~~~sh
 PYTHONPATH=src python3 tests/test_chinese_instant.py
+PYTHONPATH=src python3 tests/test_independent_session.py
 ~~~
 
-本机安装包可复用同一上游提交的运行时，替换客户端和 freefall/instant.py 后重新签名。签名变化可能需要重新授权。安装官方更新会覆盖定制改动。
+本机安装包可复用同一上游提交的运行时，替换客户端、freefall/instant.py 和 freefall/server/session.py 后重新签名。签名变化可能需要重新授权。安装官方更新会覆盖定制改动。

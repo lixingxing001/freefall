@@ -19,7 +19,12 @@ struct ShareConsent: View {
             if let new = state.disclosureNewLine {
                 Text(new).font(T.callout.weight(.semibold)).foregroundStyle(P.ink).padding(.bottom, 10)
             }
-            if state.captureMode == .app {
+            if state.independent {
+                // 共享授权只确认已有范围，不从此处切换目标或扩大范围。
+                let target = state.independentApp.isEmpty ? "未选择目标应用" : state.independentApp
+                Text(state.independentReady ? "独立模式仅共享并操作“\(target)”。" : "请先在独立模式中选择运行中的应用。")
+                    .font(T.callout).foregroundStyle(P.ink2).padding(.bottom, 12)
+            } else if state.captureMode == .app {
                 HStack(spacing: 8) {
                     Text("App to share").font(T.callout).foregroundStyle(P.ink2)
                     Picker("", selection: $state.privateApp) {
@@ -35,16 +40,20 @@ struct ShareConsent: View {
                 Text(Disclosure.privateModeHint).font(T.callout).foregroundStyle(P.ink2).padding(.bottom, 12)
             }
             HStack(spacing: 10) {
-                Button("I understand") {
+                Button("我已了解") {
+                    guard !state.independent || state.independentReady else { return }
                     state.acceptDisclosure()
                     accepted()
                 }
                 .buttonStyle(PrimaryButton())
-                .disabled(state.captureMode == .app && state.sharedApp == nil)
-                Button(state.captureMode == .screen ? "Use Private mode instead" : "Share the whole screen") {
-                    state.captureMode = state.captureMode == .screen ? .app : .screen
+                .disabled(state.independent ? !state.independentReady : state.captureMode == .app && state.sharedApp == nil)
+                if !state.independent {
+                    Button(state.captureMode == .screen ? "仅共享单个应用" : "共享整个屏幕") {
+                        guard !state.independent else { return }
+                        state.captureMode = state.captureMode == .screen ? .app : .screen
+                    }
+                    .buttonStyle(LinkButton())
                 }
-                .buttonStyle(LinkButton())
             }
         }
         .onAppear { apps = SettingsView.appChoices(state.privateApp) }

@@ -4,6 +4,9 @@ import Foundation
 // 仅本地化展示，不翻译底层协议、用户输入、模型输出或存储的历史内容。
 extension AppState {
     var chineseSharing: String {
+        if independent && !independentReady {
+            return independentApp.isEmpty ? "独立模式等待选择目标应用" : "目标应用不可用，请重新选择"
+        }
         let names = recipients(includeLive: live)
         let when = menuBarActivity.isActive ? "正在与" : "发出请求时与"
         let local = voiceStaysLocal ? "，语音留在本机" : ""

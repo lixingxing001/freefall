@@ -47,6 +47,20 @@ HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
+EXTENDED_BACKGROUND_MAX_TURNS = 18
+EXTENDED_BACKGROUND_HINT = (
+    "Do not repeatedly open the same app. If it is already open, use its existing window and "
+    "check the result of the last action. If you cannot reach the window, ask the user to show it. "
+    "A standalone 继续 means resume the previous goal, never type it into a field. If the goal "
+    "is unclear, ask the user to restate it before acting."
+)
+INDEPENDENT_HINT = (
+    "Independent mode: work only inside the selected app without taking over the user's mouse. "
+    "Do not use open, the clipboard or global shortcuts. Prefer a complete drag X1 Y1 X2 Y2 "
+    "over separate move/hold commands. Check the result on the next frame before continuing. "
+    "A standalone 继续 means resume, never type it into a field. If the goal is unclear, "
+    "ask the user to restate it before acting."
+)
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
@@ -988,6 +1002,13 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
+        # 仅协商过扩展的客户端使用更长的默认轮次，保留显式配置、超时和安全限制。
+        independent = self.mode == "background" and self.private_capture and "independent.v1" in self.capabilities
+        mac_background = self.mode == "background" and not self.local and resolve_platform(self.platform) == "macos"
+        extended = mac_background and "extended-background.v1" in self.capabilities
+        turns = cfg.turns_for(self.mode)
+        if (independent or extended) and cfg.max_turns == 0:
+            turns = EXTENDED_BACKGROUND_MAX_TURNS
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1005,7 +1026,7 @@ class Session:
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
-                max_turns=cfg.turns_for(self.mode),
+                max_turns=turns,
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
@@ -1023,8 +1044,12 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
+        if planning and independent:
+            b.hints.append(INDEPENDENT_HINT)
+        elif planning and mac_background:
             b.hints.append(BACKGROUND_HINT)
+            if extended:
+                b.hints.append(EXTENDED_BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []

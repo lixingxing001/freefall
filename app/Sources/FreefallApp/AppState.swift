@@ -149,9 +149,35 @@ final class AppState: ObservableObject {
     static var memoryDirectory = MemoryStore.defaultDirectory
     static let shared = AppState(memory: MemoryStore(directory: memoryDirectory))
 
+    // 独立模式仅持久化开关。重启后须亲自选择进程，不自动绑定同名应用。
+    @Published private(set) var independent = false
+    private(set) var independentTarget: ProcessIdentity?
+    var independentApp: String { independent ? privateApp : "" }
+    var identifyProcess: (pid_t) -> ProcessIdentity? = ProcessIdentity.of
+    var resolvePID: (String) -> pid_t? = { name in
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && $0.localizedName == name &&
+                $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        }
+        return apps.count == 1 ? apps.first?.processIdentifier : nil
+    }
+    var independentReady: Bool {
+        guard independent, captureMode == .app, mode == .background, let target = independentTarget else { return false }
+        return ProcessIdentity.stillBound(target, current: identifyProcess(target.pid))
+    }
+    @Published var requestPending = false
+    @Published var progressNote: String?
+    var didSubmit: () -> Void = {}
+    private var waitingForFrame: UUID?
+    private var receivedFrame = false
+    private var lastGoal: String?
+    private var resumableGoal: String?
+    private var failureNote: String?
+    var canContinue: Bool { resumableGoal != nil && current == nil && !requestPending && status == .connected }
+
     @Published var mode: InputMode {
         didSet {
-            defaults.set(mode.rawValue, forKey: "mode")
+            if !independent { defaults.set(mode.rawValue, forKey: "mode") }
             if mode != oldValue, let active = session {
                 active.close()
                 session = nil
@@ -201,7 +227,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
-    @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
+    @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor && !independent } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
     /// Drawings (Settings > General): the model may draw on screen, sees its
@@ -223,8 +249,20 @@ final class AppState: ObservableObject {
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
-    @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
-    @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    @Published var captureMode: CaptureMode {
+        didSet {
+            guard !independent else { return }
+            defaults.set(captureMode.rawValue, forKey: "captureMode")
+            captureChanged(oldValue != captureMode)
+        }
+    }
+    @Published var privateApp: String {
+        didSet {
+            guard !independent else { return }
+            defaults.set(privateApp, forKey: "privateApp")
+            captureChanged(oldValue != privateApp && captureMode == .app)
+        }
+    }
     /// The companies the user accepted in the disclosure (what Freefall
     /// sends, and to whom). Stored as a set, so turning Live on or switching
     /// the model to a company not in it asks again before any frame or audio
@@ -438,6 +476,12 @@ final class AppState: ObservableObject {
     }
     @Published var interruption: String?
     func finishSession() {
+        waitingForFrame = nil
+        receivedFrame = false
+        requestPending = !pendingText.isEmpty
+        resumableGoal = nil
+        if pendingText.isEmpty { lastGoal = nil }
+        failureNote = nil
         if TaskBook.settle(&tasks) { HistoryStore.save(tasks, session: nil) }
         brainSession = nil
         label = .idle
@@ -485,7 +529,9 @@ final class AppState: ObservableObject {
         } else {
             companion = CompanionSettings.load(from: d)
         }
-        mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
+        let isolated = d.bool(forKey: "independentControl")
+        independent = isolated
+        mode = isolated ? .background : (InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background)
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
         if let saved = d.string(forKey: "provider") {
             provider = saved
@@ -526,8 +572,8 @@ final class AppState: ObservableObject {
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
-        captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
-        privateApp = d.string(forKey: "privateApp") ?? ""
+        captureMode = isolated ? .app : (CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode)
+        privateApp = isolated ? "" : (d.string(forKey: "privateApp") ?? "")
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
@@ -762,6 +808,89 @@ final class AppState: ObservableObject {
 
     private var connectionAttempt = UUID()
 
+    // 不允许切换目标时把排队的请求或正在输入的语音交给另一应用。
+    private func leaveScope() -> Bool {
+        guard current == nil, !requestPending, !listening, !live, pendingText.isEmpty,
+              label != .thinking, label != .working, label != .waiting else {
+            showProblem("请先停止当前任务或语音，再切换模式或目标应用。")
+            return false
+        }
+        connectionAttempt = UUID()
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAttempt = 0
+        wantsLive = false
+        session?.close()
+        session = nil
+        status = .off
+        progressNote = nil
+        answer = nil
+        brainNote = nil
+        lastGoal = nil
+        resumableGoal = nil
+        return true
+    }
+
+    func selectIndependent(_ name: String) {
+        if independent && name == privateApp && independentReady { return }
+        guard leaveScope() else { return }
+        independent = true
+        defaults.set(true, forKey: "independentControl")
+        mode = .background
+        captureMode = .app
+        privateApp = name
+        independentTarget = name.isEmpty ? nil : resolvePID(name).flatMap(identifyProcess)
+        overlay.model.followPointer = false
+        if !name.isEmpty && !independentReady {
+            showProblem("无法唯一识别目标应用。请确认它正在运行，关闭同名副本后重新选择。")
+        }
+    }
+
+    func selectRegular(_ next: InputMode) {
+        guard next != .drive || driveConsent else { return }
+        if !independent && mode == next { return }
+        guard leaveScope() else { return }
+        if independent {
+            independentTarget = nil
+            privateApp = defaults.string(forKey: "privateApp") ?? ""
+            captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .defaultMode
+            independent = false
+            defaults.set(false, forKey: "independentControl")
+            overlay.model.followPointer = followCursor
+        }
+        mode = next
+    }
+
+    private func checkTarget() -> Bool {
+        guard independent, !independentReady else { return true }
+        let why = "请重新选择运行中的目标应用。独立模式不会切换到其他应用。"
+        status = .off
+        failPending(why)
+        brainNote = why
+        if live { endLive(notify: true) }
+        return false
+    }
+
+    // 首帧由已绑定的捕获器发出。等待超时的指令必须丢弃，禁止迟到的帧触发执行。
+    func deliverPending(to client: ClientSession) {
+        guard session === client, status == .connected, !pendingText.isEmpty, checkTarget() else { return }
+        if independent && !receivedFrame {
+            guard waitingForFrame == nil else { return }
+            let ticket = UUID()
+            waitingForFrame = ticket
+            client.resumeInput()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak client] in
+                guard let self, let client, self.session === client, self.waitingForFrame == ticket else { return }
+                self.failPending("未收到目标画面，指令已取消。请检查录屏权限，确保窗口未最小化。")
+            }
+            return
+        }
+        waitingForFrame = nil
+        let queued = pendingText
+        pendingText.removeAll()
+        for item in queued { client.sendText(item.text, replay: item.replay) }
+    }
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
         reconnectWork?.cancel()  // a connect now replaces a scheduled retry
@@ -770,6 +899,7 @@ final class AppState: ObservableObject {
         connectionAttempt = attempt
         session?.close()
         session = nil
+        guard checkTarget() else { return }
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
         brainReportsDecider = nil
@@ -904,6 +1034,12 @@ final class AppState: ObservableObject {
     }
 
     func failPending(_ why: String) {
+        if requestPending {
+            progressNote = "未能开始任务"
+            showProblem(why)
+        }
+        waitingForFrame = nil
+        requestPending = false
         pendingText.removeAll()
         if firstLook {
             firstLookState = .failed(why)
@@ -919,6 +1055,7 @@ final class AppState: ObservableObject {
     func openSession(at url: URL) {
         session?.close()
         session = nil
+        guard checkTarget() else { return }
         var cfg = SessionConfig()
         if let own = brain.ownerConnection(for: url) {
             // Only the brain this app started, at the address it bound.
@@ -940,14 +1077,15 @@ final class AppState: ObservableObject {
         }
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
-        cfg.captureMode = captureMode
+        cfg.captureMode = independent ? .app : captureMode
+        cfg.independentTarget = independentTarget
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
         cfg.confirmations = confirmRisky
         cfg.confirmCountdown = Double(countdown)
         cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
-        cfg.capture.includeOwnWindows = letModelSeeFreefall
-        overlay.setVisibleToCapture(letModelSeeFreefall)
+        cfg.capture.includeOwnWindows = !independent && letModelSeeFreefall
+        overlay.setVisibleToCapture(cfg.capture.includeOwnWindows)
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -970,6 +1108,11 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        s.events.frame = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s, !self.receivedFrame else { return }
+            self.receivedFrame = true
+            if self.independent { self.deliverPending(to: s) }
+        }
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -998,9 +1141,7 @@ final class AppState: ObservableObject {
             }
             self.rememberedTaskIDs.removeAll()
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
-            let queued = self.pendingText
-            self.pendingText.removeAll()
-            queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
+            self.deliverPending(to: s)
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
                 self.notify(.reconnected, state: .done)
@@ -1023,6 +1164,15 @@ final class AppState: ObservableObject {
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
+            if self.independent && (!self.independentReady || why.hasPrefix("independent_")) {
+                self.independentTarget = nil
+                self.privateApp = ""
+                self.progressNote = "目标不可用，任务已停止"
+                self.showProblem(why == "independent_capture_unavailable"
+                    ? "无法获取目标画面。请确认录屏权限已开启、窗口未最小化，然后重新选择应用。"
+                    : "目标应用已退出或无法验证。请重新选择应用后再发送指令。")
+                return
+            }
             if lost { self.recover(after: why) }
         }
         s.events.liveState = { [weak self, weak s] l in
@@ -1036,9 +1186,10 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        s.events.say = { [weak self] text in
-            self?.demoSaid = text
-            self?.showAnswer(text)
+        s.events.say = { [weak self, weak s] text in
+            guard let self, let s, self.session === s else { return }
+            self.demoSaid = text
+            self.showAnswer(text)
         }
         s.events.onHalt = { [weak self, weak s] kind in
             guard let self, let s, self.session === s else { return }
@@ -1053,7 +1204,13 @@ final class AppState: ObservableObject {
             }
             NSLog("Freefall halt: %@", kind?.rawValue ?? "stop")
             self.interruption = reason
+            self.progressNote = reason
+            self.requestPending = false
+            self.resumableGoal = kind == nil ? nil : self.lastGoal
             if kind == nil {
+                self.waitingForFrame = nil
+                self.lastGoal = nil
+                self.label = .paused
                 self.pendingText.removeAll()
                 if TaskBook.settle(&self.tasks) { HistoryStore.save(self.tasks, session: self.brainSession) }
             }
@@ -1076,12 +1233,22 @@ final class AppState: ObservableObject {
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
         }
-        s.events.error = { [weak self] e in
+        s.events.error = { [weak self, weak s] e in
+            guard let s, self?.session === s else { return }
+            if self?.independent == true && (e.code == "capture_start" || e.code == "accessibility") {
+                self?.failPending("无法共享所选应用。请检查系统权限、窗口和显示器。")
+                return
+            }
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
-            if n.full != n.short { self?.showProblem(n.full) }
+            if let message = Self.stopExplanation(e.message) {
+                self?.showProblem(message)
+            } else if n.full != n.short || self?.requestPending == true {
+                self?.showProblem(n.full)
+            }
+            if self?.pendingText.isEmpty == true { self?.requestPending = false }
         }
         s.events.clock = { [weak self, weak s] c in
             guard let s, self?.session === s else { return }
@@ -1094,21 +1261,42 @@ final class AppState: ObservableObject {
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !replay || !independent else { return }
+        // 服务端只接受一个执行任务。保留新草稿，防止第二次回车覆盖“继续”的原始目标。
+        guard current == nil, !requestPending else {
+            showProblem("当前任务还在执行。新指令已保留，请等待完成或先点停止。")
+            return
+        }
+        guard checkTarget() else { showProblem(brainNote ?? "请选择应用"); return }
+        let resume = !replay && ["继续", "继续啊", "继续执行", "continue"].contains(t.lowercased())
+        if resume {
+            guard canContinue, let goal = resumableGoal else {
+                showProblem("当前会话没有可继续的任务。请描述要完成的目标。")
+                return
+            }
+            t = "请先检查当前画面，仅完成以下目标中尚未完成的部分。不要重复已完成的操作，不清楚时请先询问我。原始目标：\(goal)"
+        }
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
-        if let session, status == .connected, disclosureAccepted {
-            session.sendText(t, replay: replay)  // also resumes input after a stop
-        } else {
-            // Sent once the session is up (the brain may take a few seconds to start).
-            pendingText.append(PendingText(text: t, replay: replay))
-            if status != .connecting { connect() }
-        }
+        if !resume { lastGoal = replay ? nil : t }
+        resumableGoal = nil
+        failureNote = nil
+        answer = nil
+        progressNote = nil
+        interruption = nil
+        requestPending = true
         draft = ""
+        pendingText.append(PendingText(text: t, replay: replay))
+        didSubmit()
+        if let session, status == .connected, disclosureAccepted {
+            deliverPending(to: session)
+        } else if status != .connecting {
+            connect()
+        }
     }
 
     // MARK: - First-run dry run
@@ -1238,6 +1426,11 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        waitingForFrame = nil
+        requestPending = false
+        lastGoal = nil
+        resumableGoal = nil
+        progressNote = "手动停止"
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
@@ -1365,6 +1558,7 @@ final class AppState: ObservableObject {
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { wantsLive = false; endLive(notify: true); return }
+        guard checkTarget() else { return }
         // Live streams the mic to its model: refused while the voice stays on
         // this Mac (the brain refuses it too), before asking for any consent.
         if voiceKeptLocal || voiceStaysLocal {
@@ -1408,7 +1602,7 @@ final class AppState: ObservableObject {
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
-        guard !listening, !live else { return }
+        guard !listening, !live, checkTarget() else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
         if let problem = checkReadiness(for: .spoken) {
@@ -1450,6 +1644,7 @@ final class AppState: ObservableObject {
     func showAnswer(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, forcedMode == nil else { return }  // the first-run dry run shows its own result
+        if pendingText.isEmpty { requestPending = false }
         answer = t
         answerNote = nil
         answerIsProblem = false
@@ -1557,7 +1752,30 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
-        TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
+        requestPending = false
+        if t.state == "done" {
+            progressNote = "任务已完成"
+            resumableGoal = nil
+            lastGoal = nil
+        } else if t.state == "stopped" {
+            let note = t.notes?.last ?? ""
+            let limit = Self.turnLimit(note)
+            if let limit {
+                progressNote = "达到 \(limit) 轮上限，未完成"
+                resumableGoal = lastGoal
+            } else if let failureNote {
+                progressNote = failureNote
+            } else if note.contains("command failed or denied") {
+                progressNote = "操作失败或被拒绝"
+            } else if note.contains("time limit") {
+                progressNote = "已达到任务时间上限"
+            } else if note.contains("without progress") {
+                progressNote = "操作重复且没有进展，已停止"
+            } else {
+                progressNote = interruption ?? "任务已停止"
+            }
+        }
+        TaskBook.update(t, session: brainSession, mode: independent ? "independent" : effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {
@@ -1567,7 +1785,28 @@ final class AppState: ObservableObject {
         demoProgress(t)
     }
 
+    static func stopExplanation(_ note: String) -> String? {
+        if let limit = turnLimit(note) { return "已用完 \(limit) 轮，任务尚未完成。请先检查结果，再决定是否继续。" }
+        if note.contains("command failed or denied") { return "有一步操作失败或被拒绝。请在历史记录中查看最后一步。" }
+        if note.hasPrefix("Task exceeded its time limit") { return "已达到任务时间上限，未完成的步骤不会自动执行。" }
+        if note.hasPrefix("Stopped: the same actions kept repeating") { return "多次尝试后画面仍无进展，任务已停止。" }
+        return nil
+    }
+
+    static func turnLimit(_ note: String) -> Int? {
+        guard note.hasPrefix("Stopped after "), note.hasSuffix(" without finishing") else { return nil }
+        return note.split(separator: " ").dropFirst(2).first.flatMap { Int($0) }
+    }
+
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
+        switch out.error {
+        case "independent_target_lost": failureNote = "目标应用已退出或重新启动"
+        case "independent_outside_window": failureNote = "操作超出目标窗口范围"
+        case "independent_window_changed": failureNote = "目标窗口已移动，请重试"
+        case "independent_pointer_missing": failureNote = "请先指定窗口内的操作位置"
+        case "independent_input_refused", "independent_open_refused": failureNote = "独立模式已阻止跨应用操作"
+        default: failureNote = nil
+        }
         var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
