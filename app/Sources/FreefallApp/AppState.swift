@@ -210,14 +210,36 @@ final class AppState: ObservableObject {
         set { defaults.set(newValue, forKey: "providerPickedForMe") }
     }
     var pickingFirstModel = false
-    @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
+    @Published var driveConsent: Bool {
+        didSet {
+            defaults.set(driveConsent, forKey: "driveConsent")
+            if !driveConsent {
+                if mode == .drive { mode = .background }
+                if backgroundMouse { backgroundMouse = false }
+            }
+        }
+    }
+    @Published var backgroundMouse: Bool {
+        didSet {
+            defaults.set(backgroundMouse, forKey: "backgroundMouse")
+            guard oldValue != backgroundMouse, mode == .background, !independent, session != nil else { return }
+            session?.close()
+            session = nil
+            status = .off
+            if live { connect() }
+        }
+    }
+    var backgroundMouseEnabled: Bool {
+        backgroundMouse && driveConsent && !independent && mode == .background &&
+            captureMode == .screen && effectiveMode == .background
+    }
     /// Ask before sending, deleting, paying or entering credentials (default
     /// on). Off: Freefall asks only before quitting an app or closing a window
     /// or tab. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
     @Published var countdown: Int {
         didSet {
-            let clamped = min(10, max(1, countdown))
+            let clamped = min(45, max(1, countdown))
             if clamped != countdown {
                 countdown = clamped
                 return
@@ -561,9 +583,10 @@ final class AppState: ObservableObject {
             d.set(true, forKey: "providerPickedForMe")
         }
         driveConsent = d.bool(forKey: "driveConsent")
+        backgroundMouse = d.bool(forKey: "driveConsent") && d.bool(forKey: "backgroundMouse")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
-        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
-        countdown = min(10, max(1, storedCountdown))
+        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 30
+        countdown = min(45, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
@@ -1077,6 +1100,7 @@ final class AppState: ObservableObject {
         }
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
+        cfg.backgroundMouse = backgroundMouseEnabled
         cfg.captureMode = independent ? .app : captureMode
         cfg.independentTarget = independentTarget
         cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
@@ -1244,7 +1268,8 @@ final class AppState: ObservableObject {
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
             if let message = Self.stopExplanation(e.message) {
-                self?.showProblem(message)
+                let detail = e.message.contains("command failed or denied") ? self?.failureNote : nil
+                self?.showProblem(detail.map { $0 + "。" + message } ?? message)
             } else if n.full != n.short || self?.requestPending == true {
                 self?.showProblem(n.full)
             }
@@ -1763,10 +1788,10 @@ final class AppState: ObservableObject {
             if let limit {
                 progressNote = "达到 \(limit) 轮上限，未完成"
                 resumableGoal = lastGoal
+            } else if let failure = Self.commandFailure(note) {
+                progressNote = failureNote ?? failure.short
             } else if let failureNote {
                 progressNote = failureNote
-            } else if note.contains("command failed or denied") {
-                progressNote = "操作失败或被拒绝"
             } else if note.contains("time limit") {
                 progressNote = "已达到任务时间上限"
             } else if note.contains("without progress") {
@@ -1785,9 +1810,31 @@ final class AppState: ObservableObject {
         demoProgress(t)
     }
 
+    // 仅使用约定的错误类别和动作名。网址、输入内容和模型的原始文本不写入提示。
+    static func commandFailure(_ note: String) -> (short: String, detail: String)? {
+        guard let marker = note.range(of: "command failed or denied") else { return nil }
+        let parts = note[marker.upperBound...].split(separator: ":").map { $0.trimmingCharacters(in: .whitespaces) }
+        let names = ["click":"点击", "double":"双击", "drag":"拖动", "move":"移动指针", "scroll":"滚动",
+                     "press":"按键", "type":"输入文字", "hold":"按住", "release":"松开", "open":"打开目标",
+                     "copy":"复制", "el_press":"点击控件", "el_type":"填写控件", "el_focus":"聚焦控件"]
+        let action = parts.count == 2 ? names[parts[1]] ?? "操作" : "操作"
+        switch parts.first {
+        case "confirmation_missing":
+            return ("\(action)未获确认", "「\(action)」未获得确认，可能已取消或超时。该步没有执行。可在「设置」的「安全」中调整确认倒计时。")
+        case "safety_block":
+            return ("安全检查阻止了\(action)", "「\(action)」未通过安全检查。为避免误操作，已停止任务，该步没有执行。")
+        case "no_ack":
+            return ("\(action)结果未知", "未收到「\(action)」的执行结果。为避免重复操作，已停止任务。请先核对目标窗口。")
+        case "input_failed":
+            return ("\(action)未完成", "无法确认「\(action)」已完成。为避免重复操作，已停止任务。请核对目标窗口和输入权限。")
+        default:
+            return ("操作未完成", "服务没有返回具体的失败原因，无法确认最后一步是否执行。请先核对目标窗口。")
+        }
+    }
+
     static func stopExplanation(_ note: String) -> String? {
         if let limit = turnLimit(note) { return "已用完 \(limit) 轮，任务尚未完成。请先检查结果，再决定是否继续。" }
-        if note.contains("command failed or denied") { return "有一步操作失败或被拒绝。请在历史记录中查看最后一步。" }
+        if let failure = commandFailure(note) { return failure.detail }
         if note.hasPrefix("Task exceeded its time limit") { return "已达到任务时间上限，未完成的步骤不会自动执行。" }
         if note.hasPrefix("Stopped: the same actions kept repeating") { return "多次尝试后画面仍无进展，任务已停止。" }
         return nil
@@ -1800,6 +1847,14 @@ final class AppState: ObservableObject {
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
         switch out.error {
+        case "background_mouse_interrupted": failureNote = "已让出鼠标，手势可能只执行了一部分"
+        case "no_target_app": failureNote = "未找到接收输入的应用"
+        case "off_target_app", "off_target_element": failureNote = "操作超出共享应用范围"
+        case "open_not_found": failureNote = "未找到要打开的应用或目录"
+        case "open_failed": failureNote = "系统未能打开目标"
+        case "open_scheme_refused", "open_invalid_url": failureNote = "网址无效或协议未获允许"
+        case "target_changed": failureNote = "目标窗口已切换"
+        case "background_mouse_failed": failureNote = "鼠标操作未完成"
         case "independent_target_lost": failureNote = "目标应用已退出或重新启动"
         case "independent_outside_window": failureNote = "操作超出目标窗口范围"
         case "independent_window_changed": failureNote = "目标窗口已移动，请重试"

@@ -151,7 +151,10 @@ public struct StackedWindow: Equatable, Sendable {
     public var x, y, w, h: Double
     public var isTarget: Bool
     public var owner: String?
-    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil) {
+    // 同一进程可以有多个边界完全一致的窗口，必须区分窗口编号。
+    public var windowID: UInt32?
+    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil, windowID: UInt32? = nil) {
+        self.windowID = windowID
         self.x = x
         self.y = y
         self.w = w

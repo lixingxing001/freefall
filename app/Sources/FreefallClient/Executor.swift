@@ -48,7 +48,7 @@ public struct ExecOutcome: Sendable {
 ///
 /// * dry-run: plans OS events, posts nothing.
 /// * background: AX first (press, focus, insert text, confirm), else
-///   `CGEventPostToPid` to the target app; the real pointer never moves.
+///   定向投递给目标应用。用户明确开启后，空闲时可在已核验的前台窗口点击或拖动。
 /// * drive: real `CGEventPost` to the HID stream (moves the pointer).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
@@ -85,6 +85,7 @@ public final class Executor {
     public private(set) var lastPID: pid_t?
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
+    var backgroundMouse: BackgroundMouse?
     /// OS events actually posted (not planned), for proofs and tests.
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
@@ -126,7 +127,8 @@ public final class Executor {
             let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
             if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
             out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
-                                     isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
+                                     isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String,
+                                     windowID: (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value))
         }
         return out
     }
@@ -247,6 +249,7 @@ public final class Executor {
         if let name = targetApp {
             return Apps.find(name)?.processIdentifier
         }
+        if mode == .background, let p = point { return CGEventPoster.pidAt(p, excluding: ownPID) }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
         if let last = lastPID { return last }
         if let f = Apps.frontmost?.processIdentifier, f != ownPID { return f }
@@ -260,6 +263,10 @@ public final class Executor {
     var injected = InjectedInput.shared
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        execute(cmd, mapping: mapping, observedFront: nil)
+    }
+
+    func execute(_ cmd: Command, mapping: Mapping?, observedFront: BackgroundMouse.Observation?) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -392,7 +399,7 @@ public final class Executor {
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             return ExecOutcome(ok: true, via: via, postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, observedFront: observedFront)
         }
     }
 
@@ -450,7 +457,7 @@ public final class Executor {
         }
     }
 
-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?, observedFront: BackgroundMouse.Observation? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -477,6 +484,14 @@ public final class Executor {
             return fail("target_changed")
         }
         lastPID = pid
+        if let result = backgroundMouse?.sendIfIdle(cmd, events: planned, executor: self, pid: pid,
+                                                     observed: observedFront, cursor: cursor) {
+            if result.ok {
+                lastPoint = result.cursor
+                postedCount += planned.filter { $0.usesPointer }.count
+            }
+            return result
+        }
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
@@ -805,8 +820,8 @@ public final class Executor {
     }
 
     /// `open "name"`: no input events. Dry-run resolves and reports only.
-    /// Background opens without bringing anything forward; drive brings it
-    /// forward. A session with a target app opens only that app. Drive
+    /// 默认后台不抢焦点。允许后台真实鼠标时空闲可前置，接管始终前置。
+    /// A session with a target app opens only that app. Drive
     /// reports only the opened app's display name for verification.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
@@ -856,7 +871,10 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        // 用户允许后台移动鼠标时，优先让刚打开的网页或应用可见，避免对着旧画面反复打开。
+        let foreground = mode == .background && targetApp == nil && kind != "draft" && held.isEmpty
+            && backgroundMouse?.canBringForward == true
+        if let err = performOpen(target, mode == .drive || foreground) { return fail(err) }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.

@@ -304,7 +304,7 @@ def build_context(
     task: str,
     frame: Frame,
     turn: int,
-    max_turns: int,
+    max_turns: int | None,
     held: str,
     confirmed: list[str],
     feedback: list[str],
@@ -374,5 +374,12 @@ def build_context(
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
         )
-    lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
+    if max_turns is None:
+        lines.append(
+            f"Turn {turn}. Continue from the current screen until the task is complete. "
+            "Never repeat completed actions. Verify the result and use done when finished. "
+            "Reply with command lines only."
+        )
+    else:
+        lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
     return "\n".join(lines)

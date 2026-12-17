@@ -25,7 +25,7 @@ from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
-from ..config import split_spec
+from ..config import Config, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -1002,13 +1002,26 @@ class Session:
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
-        # 仅协商过扩展的客户端使用更长的默认轮次，保留显式配置、超时和安全限制。
+        # Only negotiated macOS planners may drop default run budgets.
         independent = self.mode == "background" and self.private_capture and "independent.v1" in self.capabilities
-        mac_background = self.mode == "background" and not self.local and resolve_platform(self.platform) == "macos"
+        mac_client = not self.local and resolve_platform(self.platform) == "macos"
+        mac_background = self.mode == "background" and mac_client
         extended = mac_background and "extended-background.v1" in self.capabilities
+        continuous = (
+            planning
+            and mac_client
+            and self.mode in {"background", "drive"}
+            and "auto-progress.v1" in self.capabilities
+        )
         turns = cfg.turns_for(self.mode)
-        if (independent or extended) and cfg.max_turns == 0:
+        seconds = cfg.max_seconds
+        if continuous and cfg.max_turns == 0:
+            turns = None
+        elif (independent or extended) and cfg.max_turns == 0:
             turns = EXTENDED_BACKGROUND_MAX_TURNS
+        # Explicit file, environment and CLI limits also win when set to 120.
+        if continuous and "max_seconds" not in cfg.named and seconds == Config.max_seconds:
+            seconds = None
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1027,7 +1040,7 @@ class Session:
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=turns,
-                max_seconds=cfg.max_seconds,
+                max_seconds=seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
@@ -1044,10 +1057,23 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if continuous:
+            b.hints.append(
+                "Open a web address once with open, then inspect the loaded page. Do not also select the "
+                "address bar, type the same URL, or press Return. Check the visible result of each action."
+            )
         if planning and independent:
             b.hints.append(INDEPENDENT_HINT)
         elif planning and mac_background:
-            b.hints.append(BACKGROUND_HINT)
+            if continuous and not self.target_app and "idle-mouse.v1" in self.capabilities:
+                b.hints.append(
+                    "Mode: background. While idle, open can bring an app forward. Click, double, scroll and "
+                    "complete drag X1 Y1 X2 Y2 can use the system mouse on the visible front window. "
+                    "When the user is active, events go directly to the app. Prefer complete drag strokes. "
+                    "Keys target the last opened or clicked app. Use open instead of system shortcuts."
+                )
+            else:
+                b.hints.append(BACKGROUND_HINT)
             if extended:
                 b.hints.append(EXTENDED_BACKGROUND_HINT)
         if planning and self.draw_notes:
@@ -1247,7 +1273,8 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            # Individual requests, confirmations and capture waits retain their limits.
+            async with asyncio.timeout(getattr(b.cfg, "max_seconds", self.cfg.max_seconds)):
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:

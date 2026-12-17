@@ -7,6 +7,8 @@ import FreefallCore
 /// It never modifies or blocks events. Events Freefall posts carry
 /// `Freefall.eventTag` and are ignored.
 public final class UserInputTap {
+    // 仅用于空闲检测，后台模式照常忽略普通输入的中断请求。
+    var onUserActivity: (() -> Void)?
     public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
     /// Every Esc the user presses (not ours): stops speech and clears ink.
     public var onEscape: (() -> Void)?
@@ -22,7 +24,7 @@ public final class UserInputTap {
 
     public static let mask: CGEventMask = {
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-                                    .leftMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+                                    .leftMouseUp, .rightMouseUp, .otherMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
         return types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
     }()
 
@@ -64,6 +66,7 @@ public final class UserInputTap {
     /// Feed one event through the arbiter (also used by tests).
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
+        if !input.isOurs { onUserActivity?() }
         if input.kind == .keyDown, input.keyCode == 53, !input.isOurs { onEscape?() }
         let d = arbiter.observe(input, agentBusy: agentBusy())
         if d != .ignore { onDecision?(d, input) }
@@ -81,6 +84,7 @@ public final class UserInputTap {
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let me = Unmanaged<UserInputTap>.fromOpaque(refcon).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                me.onUserActivity?()
                 if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
             } else if let o = UserInputTap.observe(type, event, time: me.clock.now()) {
                 me.handle(o)

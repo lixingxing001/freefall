@@ -130,12 +130,49 @@ struct IndependentTargetPicker: View {
                 Text("目标应用不可用，请打开后刷新或重新选择。")
                     .font(T.callout).foregroundStyle(P.hold)
             }
-            Text("共享所选应用的可见窗口。可在其他应用使用键鼠，请勿同时操作目标窗口。部分画布不支持后台拖动。默认最多 18 轮，可能增加模型费用。")
+            Text("请勿同时操作目标窗口。部分画布不支持后台拖动，应用重启后需重新选择。")
                 .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { refresh() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refresh() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refresh() }
+    }
+}
+
+/// 后台的真实鼠标选项单独授权。范围不足时不改写偏好，也不显示为已生效。
+struct BackgroundMouseControl: View {
+    @ObservedObject var state: AppState
+
+    private var restriction: String? {
+        if state.independent { return "独立模式始终使用虚拟指针。" }
+        if state.mode != .background { return "仅后台模式可用。" }
+        if !state.driveConsent && state.captureMode != .screen {
+            return "需在「安全」允许接管，并在「隐私」选择整个屏幕。"
+        }
+        if !state.driveConsent { return "需先在「设置」的「安全」中允许接管模式。" }
+        if state.captureMode != .screen { return "仅在「隐私」选择共享整个屏幕后可用。" }
+        return nil
+    }
+
+    private var busy: Bool {
+        state.requestPending || state.current != nil || state.listening || state.live ||
+            state.label == .thinking || state.label == .working || state.label == .waiting
+    }
+
+    var body: some View {
+        let reason = restriction
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: reason == nil ? $state.backgroundMouse : .constant(false)) {
+                Text("空闲时用真实鼠标点击和拖动").font(T.label)
+            }
+            .toggleStyle(CanopySwitch())
+            .disabled(reason != nil || busy)
+            .opacity(reason != nil || busy ? 0.55 : 1)
+            if let note = reason ?? (busy ? "任务或语音结束后可修改。" : nil) {
+                Text(note).font(T.caption).foregroundStyle(P.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -151,7 +188,7 @@ extension InputMode {
     var note: String {
         switch self {
         case .dryRun: return "仅预演操作步骤，不会实际点击。"
-        case .background: return "后台操作不移动你的鼠标。默认最多 18 轮，可能增加模型费用。"
+        case .background: return "默认直接向应用发送操作，移动鼠标不会暂停。可单独开启空闲时使用真实鼠标。"
         case .drive: return "使用真实鼠标和键盘。移动鼠标可接管，连按两次 Esc 停止。"
         case .guide: return "在屏幕上标注并讲解，由你完成操作。"
         }
@@ -279,9 +316,9 @@ struct ModeComparison: View {
 
     static let entries: [Entry] = [
         Entry(mode: .dryRun, detail: "只预演步骤，不点击、不输入。操作键鼠可能暂停预演。", example: "先检查操作计划"),
-        Entry(mode: .background, detail: "自动操作，不占鼠标。全屏共享时可跨应用，切换窗口可能影响目标。", example: "打开 IDEA 并新建文件"),
-        Entry(mode: nil, detail: "只看和操作选定的应用。你可在其他应用使用键鼠，任务不会因此暂停。", example: "让 IDEA 写诗，同时用浏览器"),
-        Entry(mode: .drive, detail: "使用真实鼠标和键盘。你移动鼠标或打字时，任务会暂停。", example: "操作不支持后台拖动的画布"),
+        Entry(mode: .background, detail: "共享全屏时可跨应用。你用键鼠时，操作直接发给应用，移动鼠标不会暂停。空闲时可前置应用，用真实鼠标点击和拖动。", example: "空闲时拖动画布上的图形"),
+        Entry(mode: nil, detail: "仅共享并操作选定的应用进程，不移动真实鼠标。", example: "让 IDEA 整理代码，同时用浏览器查资料"),
+        Entry(mode: .drive, detail: "使用真实鼠标和键盘。你移动鼠标或打字时，任务会暂停。", example: "在前台填写表格并调整列宽"),
         Entry(mode: .guide, detail: "标出位置并讲解，由你点击和输入。跟着操作不会暂停。", example: "学习如何设置快捷键")
     ]
 
@@ -314,12 +351,10 @@ struct ModeComparison: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            if state.mode == .background {
-                Text("后台和独立默认最多 18 轮，轮次越多，模型费用可能越高。")
-                    .font(T.caption).foregroundStyle(P.ink2)
-                    .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
-            }
-            if !state.driveConsent {
+            Text("后台、接管和独立模式无总轮数限制。任务未完成时会继续执行，长任务可能持续产生模型费用。点击「停止」或连按两次 Esc 可终止任务。")
+                .font(T.caption).foregroundStyle(P.ink2)
+                .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+            if !state.driveConsent && (state.mode != .background || state.independent) {
                 Text("接管需要先在「安全」中允许使用真实鼠标和键盘。")
                     .font(T.caption).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
             }

@@ -279,6 +279,9 @@ struct PopoverView: View {
             if state.independent { IndependentTargetPicker(state: state) }
             if BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide {
                 Text("演示模型只模拟或引导，不会实际点击。").font(T.callout).foregroundStyle(P.ink2)
+            } else if state.backgroundMouseEnabled {
+                Text("空闲时会移动真实鼠标点击和拖动。你使用键鼠时，操作直接发给应用，移动鼠标不会暂停。")
+                    .font(T.callout).foregroundStyle(P.ink2)
             } else if !state.independent {
                 Text(state.mode.note).font(T.callout).foregroundStyle(P.ink2)
                     .animation(Theme.Motion.snappy, value: state.mode)

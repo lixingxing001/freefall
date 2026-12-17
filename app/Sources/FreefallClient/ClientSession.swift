@@ -7,6 +7,11 @@ public struct SessionConfig {
     /// Background (acting, pointer untouched) by default; Dry-run on request.
     public var mode: InputMode = .background
     public var driveConsent = false
+    public var backgroundMouse = false
+    var permitsBackgroundMouse: Bool {
+        backgroundMouse && driveConsent && inputTap && mode == .background && independentTarget == nil
+            && captureEnabled && captureMode == .screen && targetApp == nil && capture.targetApp == nil
+    }
     /// The owner token of the brain the app started (BrainProcess), proved
     /// (never sent) in session.create so that brain honors the user's Drive
     /// consent, confirmations and Live provider, and required back from it
@@ -147,6 +152,7 @@ public final class ClientSession {
     var tap: UserInputTap?
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
+    private var observedFront: [UInt32: BackgroundMouse.Observation] = [:]
     var latest: Mapping?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
     let simulation = Executor(mode: .dryRun)
@@ -275,6 +281,8 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.mode == .background || config.mode == .drive { c.append("auto-progress.v1") }
+        if executor.backgroundMouse != nil && config.permitsBackgroundMouse { c.append("idle-mouse.v1") }
         if config.independentTarget != nil { c.append("independent.v1") }
         else if config.mode == .background { c.append("extended-background.v1") }
         if overlay != nil {
@@ -344,6 +352,11 @@ public final class ClientSession {
                     return
                 }
                 events.log("input tap unavailable; user takeover detection is off")
+            }
+            if config.permitsBackgroundMouse, let port = t.tap {
+                let mouse = BackgroundMouse(clock: clock) { CGEvent.tapIsEnabled(tap: port) }
+                t.onUserActivity = { mouse.yieldPointer() }
+                executor.backgroundMouse = mouse
             }
             tap = t
         } else {
@@ -781,7 +794,14 @@ public final class ClientSession {
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        if let mouse = executor.backgroundMouse {
+            observedFront[f.seq] = Apps.frontmost.flatMap { ProcessIdentity.of($0.processIdentifier) }
+                .map { BackgroundMouse.Observation(process: $0, windows: mouse.stack($0.pid)) }
+        }
+        if frames.count > 64, let oldest = frames.keys.min() {
+            frames[oldest] = nil
+            observedFront[oldest] = nil
+        }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -1373,10 +1393,12 @@ public final class ClientSession {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
+        // 真实点击必须有对应画面。仅保存本机会话中的进程身份，永不传给模型。
+        let observed = cmd.frame_seq.flatMap { observedFront[$0] }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let out = backend.execute(command, mapping: mapping, observedFront: observed)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1437,6 +1459,9 @@ public final class ClientSession {
             events.log("cmd \(cmd.cmd_id): \(note)")
             if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
         }
+        if executor.backgroundMouse != nil && out.planned.contains(where: { $0.usesPointer }) {
+            events.log("background pointer via=\(out.via) ok=\(out.ok)")
+        }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }
@@ -1463,6 +1488,7 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        executor.backgroundMouse?.yieldPointer()
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

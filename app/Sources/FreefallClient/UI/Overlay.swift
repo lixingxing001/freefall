@@ -109,13 +109,16 @@ struct OverlayRootView: View {
                         .position(x: x, y: center.y)
                         .allowsHitTesting(false)
                 }
-                // Pill: centred on the body centre, its centre 22 pt + half height below it.
+            }
+            // 确认不能跟着指针跑到屏幕边缘，也不能随吉祥物一起隐藏。
+            if (model.visible || model.confirm != nil) && onThisScreen {
                 PillContent(model: model, time: pose.time)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
                     })
                     .frame(width: 600, height: 60)
-                    .position(x: center.x, y: center.y + Theme.Buddy.pillGap + 15)
+                    .position(x: model.confirm == nil ? center.x : size.width / 2,
+                              y: model.confirm == nil ? center.y + Theme.Buddy.pillGap + 15 : min(84, size.height / 2))
             }
         }
         .coordinateSpace(name: "overlay")

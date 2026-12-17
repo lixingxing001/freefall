@@ -9,7 +9,12 @@
 - 点击左上角模式名称，选择「独立」，再选择已运行且窗口未最小化的应用。此模式只捕获目标应用窗口，使用进程定向输入和虚拟指针。独立模式不调用全局鼠标输入，不允许直接打开其他应用。请先用普通后台模式打开所需应用。
 - 目标按进程号和启动时间校验。进程退出或重启需要重新选择。首帧等待超时会丢弃待发送的请求，迟到的画面不会恢复已取消的任务。切换模式会断开旧会话，退出独立模式后恢复上一次常规共享范围。
 - 用户可在其他应用使用键鼠。独立模式不提供虚拟桌面，同进程的窗口共享应用状态。请勿同时编辑目标窗口。部分画布、键盘快捷键和弹窗不响应后台事件，投递成功也不能保证应用已生效。
-- 新版 macOS 客户端与配套服务协商后，后台及独立模式默认上限由 6 轮调至 18 轮，可能增加模型耗时和费用。显式 max_turns、任务时限、重复操作检测和安全确认仍有效。使用旧服务时沿用旧限制。
+## 连续执行与鼠标控制
+
+- 第 6 版客户端使用配套服务。后台、独立和接管的普通任务默认没有总轮次上限或任务总倒计时。模型判断并验证完成、用户单击「停止」或连按两次 Esc 可结束。长任务会持续消耗模型额度。模拟和引导、旧客户端及服务端显式设置的限制仍按原配置执行。
+- 每次打开网址后先看新画面，跳过同批剩余操作，避免又把相同网址输入地址栏。找不到目标或画面过旧时，已确定没有发出的输入会交给模型重新规划。连续没有进展会逐步放慢重试，间隔最多 8 秒，重复无效的第三次点击仍会被拦截。
+- 「后台」可单独打开「空闲时用真实鼠标点击和拖动」，需要同意接管、共享全屏并启用输入监听。默认关闭。键鼠空闲 0.8 秒，且未按住修饰键或鼠标时，可将新打开的应用前置，在已经核对过进程身份及窗口编号的前台窗口执行真实点击、双击、滚动和完整拖动。用户活动时优先使用应用定向输入。用户在拖动中接手时会松开按钮并重新观察，避免重放未完成的手势。独立及单应用共享禁用此选项。
+- 未获确认、安全检查拒绝、未收到执行回执及输入失败分别提示。确认按钮固定在屏幕上部，默认等待 30 秒，保留手动设置。确认超时不会替用户批准。屏幕权限失效、模型服务故障、目标丢失或结果未知仍可能停止。诊断只标明动作种类和原因，不在错误提示中复述输入内容。
 
 ## 五种模式怎么选
 
@@ -18,7 +23,7 @@
 | 模式 | 谁来操作 | 适合的任务 |
 | --- | --- | --- |
 | 模拟 | 只展示计划，不实际输入 | 先看自动化打算做什么 |
-| 后台 | 助手定向操作，保留用户鼠标。共享全屏时可以跨应用 | 打开 IDEA 并新建文件 |
+| 后台 | 可跨应用。空闲时可选真实鼠标，用户操作时使用定向输入 | 打开 IDEA 并新建文件 |
 | 独立 | 助手锁定已选应用，用户在其他应用使用键鼠 | 让已打开的 IDEA 写诗，同时浏览网页 |
 | 接管 | 助手使用真实键鼠，用户手动介入会暂停 | 需要真实拖动的画布 |
 | 引导 | 助手标注和解释，用户动手 | 跟着学习软件操作 |
@@ -27,7 +32,7 @@
 
 - 后台模式适用于支持后台操作的程序。接管模式会移动真实指针。模拟模式只预演。
 - 接管时，用户操作仍会中断执行。连按两次 Esc 紧急停止。标准模式忽略连续相同坐标的重复通知。遇到硬件轻微漂移，可以在设置的安全页选择防抖。
-- 面板展示本机检测到的接管原因。在当前会话因轮数上限或接管而停止、仍有明确文字目标时，可点击继续。继续会带原始目标发起新请求，请模型先检查画面。手动停止和更换目标会清除续做信息。模型可能遗漏上下文，涉及付款、发送或删除时请先核实结果。
+- 面板展示本机检测到的接管原因。在当前会话因旧服务的轮数上限或接管而停止、仍有明确文字目标时，可点击继续。继续会带原始目标发起新请求，请模型先检查画面。手动停止和更换目标会清除续做信息。模型可能遗漏上下文，涉及付款、发送或删除时请先核实结果。
 - 可用中文短句包括“往下滑”“向上滚动”“下一个标签页”“放大”“缩小”。快捷指令沿用原有的模式和安全检查。复合句由模型处理。
 - 设置中可选择中文识别。语音转写需要可用的识别服务，实时语音需要兼容的实时模型和密钥。界面主要区域已汉化，部分引导、诊断和第三方消息保留原文。
 
@@ -41,7 +46,7 @@
 
 ~~~sh
 swift build -c release --product FreefallApp
-swift test --filter 'Independent|CompanionRecoveryTests|InputReadinessAppTests|SessionCleanupTests|PointerToleranceTests|PlanningTakeoverTests|TaskBookTests|LiveReconnectFailureTests|SafetyTests|HistoryViewTests'
+swift test --filter 'BackgroundMouse|BackgroundPointerTests|InstantClientTests|ConfirmPillTests|ModeComparisonTests|Independent|CompanionRecoveryTests|InputReadinessAppTests|SessionCleanupTests|PointerToleranceTests|PlanningTakeoverTests|TaskBookTests|LiveReconnectFailureTests|SafetyTests|HistoryViewTests'
 ~~~
 
 在安装好项目依赖的仓库根目录运行以下命令。
@@ -49,6 +54,7 @@ swift test --filter 'Independent|CompanionRecoveryTests|InputReadinessAppTests|S
 ~~~sh
 PYTHONPATH=src python3 tests/test_chinese_instant.py
 PYTHONPATH=src python3 tests/test_independent_session.py
+PYTHONPATH=src python3 tests/test_auto_progress.py
 ~~~
 
-本机安装包可复用同一上游提交的运行时，替换客户端、freefall/instant.py 和 freefall/server/session.py 后重新签名。签名变化可能需要重新授权。安装官方更新会覆盖定制改动。
+本机安装包可复用同一上游提交的运行时，替换客户端、freefall 下的 instant.py、server/session.py、server/dispatch.py、brain/prompt.py 和 brain/loop.py 后重新签名。签名变化可能需要重新授权。安装官方更新会覆盖定制改动。

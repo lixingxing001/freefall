@@ -162,8 +162,9 @@ def sends_keys(cmd: Command) -> bool:
 
 @dataclass
 class BrainConfig:
-    max_turns: int = 6
-    max_seconds: float = 120.0
+    # None disables only that run-wide budget. Per-call safety limits still apply.
+    max_turns: int | None = 6
+    max_seconds: float | None = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -213,6 +214,10 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+
+
+# Neither opening the same app nor moving a bare pointer proves useful progress.
+PROGRESS_VERBS = MUTATING - {"hold", "copy", "open", "el_focus"}
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -451,6 +456,8 @@ class Brain:
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
         self.cfg = config or BrainConfig()
+        self._progress_action: tuple[int, int | None, float | None] | None = None
+        self._idle_turns = 0
         self.print = printer or Printer(clock)
         self.cursor = cursor
         self.ax_chain = ax_chain
@@ -1333,7 +1340,12 @@ class Brain:
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
             self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            if self.cfg.max_turns is None:
+                # Later lines may depend on focus or state this line never established.
+                self._refused_turn = True
+                self.confirmed.append(f"{cmd.as_written} (skipped to prevent replay)")
+            else:
+                self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
@@ -1465,6 +1477,17 @@ class Brain:
         if moves_focus(cmd):
             self._note_focus_moved()
         if res.error is None:
+            # Start measuring at the first acknowledged edit or navigation, never
+            # at the start of inference. A bare move is not a drawing stroke.
+            if (
+                self.cfg.max_turns is None
+                and not self._releasing
+                and not self._moving_back
+                and self._progress_action is None
+                and changes0 is not None
+                and (cmd.verb in PROGRESS_VERBS or (cmd.verb == "move" and self._held_at is not None))
+            ):
+                self._progress_action = changes0, seq0, res.posted_client_t
             await self._retarget(cmd)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
@@ -2004,14 +2027,22 @@ class Brain:
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
-        True when the turn only tried to repeat itself again (every action
-        was skipped): the run is stuck. A repeat counts only when the screen
+        True when a finite run is stuck. A continuous run keeps the blocked
+        prefix and asks for a fresh plan. A repeat counts only when the screen
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        if self.cfg.max_turns is None and len(self._repeat_blocked) == len(acts):
+            # No new action ran. An animation or a shorter attempted prefix
+            # must not reset the guard and let a fourth copy through.
+            self.feedback.append(
+                "A repeated or possibly completed action was blocked. The remaining steps were skipped. "
+                "Check the current result and use a different approach. Do not replay the blocked action."
+            )
+            return False
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
@@ -2031,6 +2062,49 @@ class Brain:
                 "skipped."
             )
         return False
+
+    async def _after_incomplete(self, changes0: int | None, result: RunResult) -> bool:
+        """Keep the repeat guard. Slow down an idle planner without restarting the task."""
+        if self._after_repeat(changes0, result):
+            return True
+        if self.cfg.max_turns is not None or self._stopping():
+            return False
+        if self._progress_action is not None and self._changed_after(*self._progress_action):
+            self._idle_turns = 0
+        else:
+            self._idle_turns += 1
+        if self._repeat_blocked:
+            self._idle_turns = max(3, self._idle_turns)
+        if self._idle_turns >= 3:
+            self.feedback.append(
+                "No visible progress. Recheck the current screenshot and change strategy. "
+                "Avoid loops of inspect, move or wait. Never replay completed actions. "
+                "If finished, report done. If essential information is missing, ask with say alone."
+            )
+            # Delay 0.5, 1, 2, 4, then 8 seconds. Never wait while holding input.
+            if self._held_at is None and not self.executor.held.keys:
+                await self._idle_backoff(0.5 * 2 ** min(4, self._idle_turns - 3))
+        return False
+
+    async def _idle_backoff(self, delay: float) -> None:
+        # Session.stop cancels this task directly. Also poll the hardware kill
+        # switch and interruption flag while no model or dispatcher is running.
+        while delay > 0 and not self._stopping():
+            await asyncio.sleep(min(0.1, delay))
+            delay -= 0.1
+
+    async def _trim_history(self) -> None:
+        """Bound retained history and per-turn scans for continuous tasks."""
+        keep = 200
+        del self.confirmed[:-keep]
+        del self.said[:-keep]
+        for t in self.timings[:-keep]:
+            self._log("timing", **t.to_dict())
+        del self.timings[:-keep]
+        finished = {w for w in self._watchers if w.done()}
+        if finished:
+            self._watchers = [w for w in self._watchers if w not in finished]
+            await asyncio.gather(*finished, return_exceptions=True)
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
@@ -2164,13 +2238,15 @@ class Brain:
         `captured`, as in ring.shows_after), a changed frame captured before
         the input does not count, even when it arrived after the input was
         sent; one captured at the input's own time does."""
-        c0 = self._changes_at_mutation
+        return self._changed_after(self._changes_at_mutation, self._seq_at_mutation, client_t)
+
+    def _changed_after(self, c0: int | None, seq0: int | None, client_t: float | None) -> bool:
         changes = getattr(self.ring, "changes", 0)
         if c0 is None or changes <= c0:
             return False
-        if client_t is None or self._seq_at_mutation is None:
+        if client_t is None or seq0 is None:
             return True
-        new = [f for f in self.ring.latest(1 << 16) if f.changed and f.seq > self._seq_at_mutation]
+        new = [f for f in self.ring.latest(1 << 16) if f.changed and f.seq > seq0]
         if len(new) < changes - c0:
             return True  # some fell out of the ring: their capture time is unknown
         for f in new:
@@ -2320,15 +2396,16 @@ class Brain:
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
+        self._idle_turns = 0
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
-        while turn < self.cfg.max_turns:
+        while self.cfg.max_turns is None or turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.cfg.max_seconds is not None and self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
@@ -2345,6 +2422,8 @@ class Brain:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
+            if self.cfg.max_turns is None:
+                await self._trim_history()
             turn += 1
             early = None
             if (
@@ -2365,6 +2444,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._progress_action = None
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
@@ -2474,9 +2554,9 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
-                    if self._after_repeat(changes0, result):
+                    if await self._after_incomplete(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if self.cfg.max_turns is None or turn < self.cfg.max_turns:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -2497,9 +2577,9 @@ class Brain:
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
-                    if not self.cfg.dry_run and self._after_repeat(changes0, result):
+                    if not self.cfg.dry_run and await self._after_incomplete(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and (self.cfg.max_turns is None or turn < self.cfg.max_turns):
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
@@ -2518,7 +2598,7 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
-            if self._after_repeat(changes0, result):
+            if await self._after_incomplete(changes0, result):
                 break
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.

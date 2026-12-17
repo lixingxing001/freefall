@@ -84,8 +84,9 @@ struct SettingsView: View {
                 LabeledContent("执行模式") {
                     ModeSegments(state: state).frame(width: 320)
                 }
-                ModeComparison(state: state, examples: true)
                 if state.independent { IndependentTargetPicker(state: state) }
+                if state.mode == .background { BackgroundMouseControl(state: state) }
+                ModeComparison(state: state, examples: true)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("速度").accessibilityHidden(true)
@@ -142,16 +143,16 @@ struct SettingsView: View {
                     Text("关闭后，仅在退出应用、关闭窗口或标签页前询问。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            Stepper(value: $state.countdown, in: 1...10) {
+            Stepper(value: $state.countdown, in: 1...45) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack { Text("确认倒计时"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("等待确认的时间。未选择立即执行时，操作会取消。").font(T.callout).foregroundStyle(P.ink2)
+                    Text("敏感操作需点「立即执行」。超时会取消该操作，普通步骤不会按此倒计时停止。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Toggle(isOn: $state.driveConsent) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("允许接管模式")
-                    Text("接管模式使用真实鼠标和键盘。连按两次 Esc 停止。").font(T.callout).foregroundStyle(P.ink2)
+                    Text("接管会使用真实鼠标和键盘。「后台」仍需单独开启真实鼠标。连按两次 Esc 停止。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             LabeledContent("紧急停止") { Text("连按两次 Esc，始终有效").foregroundStyle(P.ink2) }

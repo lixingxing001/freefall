@@ -141,6 +141,7 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.confirmation_missing_id = None
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -199,7 +200,11 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        requested = v.action == "confirm" and self.live
+        result = await super().finalize(cmd, v)
+        if requested and result.action == "deny":
+            self.confirmation_missing_id = s.cmd_id
+        return result
 
 
 class DryRunOnly(ValueError):
@@ -378,7 +383,20 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
-MAX_RECOVERIES = 2  # refusals in a row before the task stops
+MAX_RECOVERIES = 2  # finite planners only
+# Exact Mac errors raised before posting any input. No permission, target
+# boundary, ambiguous write or missing acknowledgement can enter this path.
+UNPOSTED_HINTS = {
+    "no_target_app": "Recheck the intended window and focus before acting. Stay within the shared app.",
+    "open_not_found": RECOVERY_HINTS["open_not_found"],
+    "element_disabled": RECOVERY_HINTS["element_disabled"],
+    "no_frame_mapping": "Use the new screenshot to locate the intended control again.",
+    "stale_target": "The target changed. Locate it using the new screenshot and element table.",
+}
+FAILURE_VERBS = frozenset({
+    "click", "double", "drag", "move", "scroll", "press", "type", "hold", "release",
+    "open", "copy", "el_press", "el_type", "el_focus",
+})
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -406,6 +424,16 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
+def _gesture_key(cmd):
+    """Match even when the planner spells a partially posted gesture differently."""
+    args = cmd.args
+    if cmd.verb in ("click", "double"):
+        return ("click", args["x"], args["y"], args.get("button", "left"))
+    if cmd.verb in ("drag", "scroll"):
+        return (cmd.verb, *sorted(args.items()))
+    return None
+
+
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
@@ -413,6 +441,7 @@ class SessionBrain(Brain):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._partial_gestures = set()
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
@@ -496,6 +525,39 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
+    def _repeats(self, cmd):
+        return super()._repeats(cmd) or (bool(self._partial_gestures) and _gesture_key(cmd) in self._partial_gestures)
+
+    def _continuous(self):
+        s = self.executor.s
+        return (
+            self.cfg.max_turns is None and not s.local and s.mode in ("background", "drive")
+            and "auto-progress.v1" in s.capabilities and resolve_platform(s.platform) == "macos"
+        )
+
+    def _stop_reason(self, cmd, cmd_id, denied, error):
+        # Only fixed, non-sensitive tokens go to the history and overlay.
+        if denied:
+            missing = getattr(self.gate, "confirmation_missing_id", None) == cmd_id
+            reason = "confirmation_missing" if missing else "safety_block"
+        else:
+            reason = "no_ack" if error == "no acknowledgement" else "input_failed"
+        verb = cmd.verb if cmd.verb in FAILURE_VERBS else "action"
+        return f"command failed or denied: {reason}:{verb}"
+
+    async def _reobserve(self, hint):
+        # Drop dependent lines, including done. _refused_turn allows only
+        # necessary releases and keeps the normal no-progress backoff active.
+        self._refused_turn = True
+        self._done_summary = None
+        if self._held_at is not None or self.executor.held.keys or self.gate.held:
+            self.interrupt("release held input before replanning")
+        self.feedback.append(hint)
+        ring = self.executor.s.ring
+        seq = ring.seq
+        if not await ring.wait_for(lambda f: self.killswitch.stopped or f.seq > seq, 5, poll=0.1):
+            self.killswitch.trigger("no fresh frame")
+
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
@@ -550,12 +612,39 @@ class SessionBrain(Brain):
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
-        if error or timing.extra.get("verdict") == "deny":
+        denied = timing.extra.get("verdict") == "deny"
+        continuous = self._continuous()
+        if error or denied:
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
+            if continuous and not denied and not self._releasing and isinstance(error, str):
+                if (
+                    error in UNPOSTED_HINTS and cmd.verb not in {"hold", "release"}
+                    and not (error == "no_frame_mapping" and cmd.verb in ELEMENT_REF_VERBS)
+                ):
+                    await self._reobserve(
+                        f"No input was posted ({error}). Remaining lines were skipped. "
+                        + UNPOSTED_HINTS[error]
+                    )
+                    return
+                if (
+                    error == "background_mouse_interrupted" and self.cfg.background
+                    and s.mode == "background" and not s.target_app
+                    and (gesture := _gesture_key(cmd)) is not None
+                ):
+                    # The Mac posted some events before yielding the pointer.
+                    # Never retry this gesture in this task.
+                    self._partial_gestures.add(gesture)
+                    await self._reobserve(
+                        "The mouse gesture may have partially executed. Inspect its result on the new screen. "
+                        "Do not repeat it. Plan only unfinished steps using a different approach."
+                    )
+                    return
             self.interrupt("command rejected")
-            if error == "stale_target":
+            if continuous:
+                self.killswitch.trigger(self._stop_reason(cmd, cmd_id, denied, error))
+            elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
@@ -575,6 +664,14 @@ class SessionBrain(Brain):
                     x, y = ("x1", "y1") if cmd.verb == "drag" else ("x", "y")
                     hit = self._hit(cmd.args[x], cmd.args[y])
                 self.recording.acknowledge(cmd, hit)
+            if (
+                continuous and cmd.verb == "open" and timing.extra.get("verdict") == "allow"
+                and cmd.args["text"].strip().lower().startswith(("https://", "http://"))
+            ):
+                await self._reobserve(
+                    "The browser accepted the URL. Remaining lines were skipped. Check the new page "
+                    "and continue only the unfinished steps. Do not retype or reopen the URL."
+                )
 
     def refuses_long_type(self, cmd, timing, assessment) -> bool:
         """A Windows Drive `type` line over WINDOWS_DRIVE_TYPE_CHARS is refused

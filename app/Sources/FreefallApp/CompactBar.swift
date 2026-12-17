@@ -28,6 +28,7 @@ struct CompactBar: View {
     private var targetMissing: Bool { state.independent && !state.independentReady }
 
     private var modeTitle: String {
+        if state.backgroundMouseEnabled { return "后台 · 可移动鼠标" }
         if !state.independent { return state.mode.title }
         return "独立 · " + (state.independentApp.isEmpty ? "选择应用" : state.independentApp)
     }
@@ -73,11 +74,11 @@ struct CompactBar: View {
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                 }
                 .padding(.vertical, 4).padding(.horizontal, 8)
-                .foregroundStyle(state.independent ? P.canopyDeep : P.ink)
-                .background(state.independent ? P.canopySoft : P.surfaceSunken, in: Capsule())
+                .foregroundStyle(state.independent || state.backgroundMouseEnabled ? P.canopyDeep : P.ink)
+                .background(state.independent || state.backgroundMouseEnabled ? P.canopySoft : P.surfaceSunken, in: Capsule())
             }
             .buttonStyle(.plain)
-            .frame(maxWidth: state.independent ? 152 : 64, alignment: .leading)
+            .frame(maxWidth: state.independent || state.backgroundMouseEnabled ? 152 : 64, alignment: .leading)
             .help("更改执行模式与目标应用")
             .accessibilityLabel("执行模式，\(modeTitle)")
             .popover(isPresented: $choosingMode, arrowEdge: .bottom) {
@@ -160,13 +161,13 @@ private struct CompactModeOptions: View {
             Text("执行模式").font(T.headline)
             ModeSegments(state: state)
             if state.independent { IndependentTargetPicker(state: state) }
+            if state.mode == .background { BackgroundMouseControl(state: state) }
             ModeComparison(state: state)
             if BrainLaunch.provider(named: state.provider).scripted {
                 Text("演示模型仅预演，不实际操作。").font(T.callout).foregroundStyle(P.holdDeep)
             }
             Divider()
             Text(state.chineseSharing).font(T.caption).foregroundStyle(P.ink2)
-            Text("连按两次 Esc 可紧急停止。").font(T.caption).foregroundStyle(P.ink2)
         }
         .frame(width: 360, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
