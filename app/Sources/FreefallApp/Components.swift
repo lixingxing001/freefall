@@ -266,3 +266,64 @@ func formatDuration(_ s: Double) -> String {
     if s < 3600 { return String(format: "%.0f min", s / 60) }
     return String(format: "%.0f h", s / 3600)
 }
+
+/// 与分段按钮保持同一顺序。独立模式复用后台协议，但要单独显示其权限边界。
+struct ModeComparison: View {
+    struct Entry: Identifiable {
+        let mode: InputMode?
+        let detail: String
+        let example: String
+        var id: String { mode?.rawValue ?? "independent" }
+        var title: String { mode?.title ?? "独立" }
+    }
+
+    static let entries: [Entry] = [
+        Entry(mode: .dryRun, detail: "只预演步骤，不点击、不输入。操作键鼠可能暂停预演。", example: "先检查操作计划"),
+        Entry(mode: .background, detail: "自动操作，不占鼠标。全屏共享时可跨应用，切换窗口可能影响目标。", example: "打开 IDEA 并新建文件"),
+        Entry(mode: nil, detail: "只看和操作选定的应用。你可在其他应用使用键鼠，任务不会因此暂停。", example: "让 IDEA 写诗，同时用浏览器"),
+        Entry(mode: .drive, detail: "使用真实鼠标和键盘。你移动鼠标或打字时，任务会暂停。", example: "操作不支持后台拖动的画布"),
+        Entry(mode: .guide, detail: "标出位置并讲解，由你点击和输入。跟着操作不会暂停。", example: "学习如何设置快捷键")
+    ]
+
+    @ObservedObject var state: AppState
+    var examples = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Self.entries) { entry in
+                let selected = state.independent ? entry.mode == nil : entry.mode == state.mode
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Text(entry.title).font(T.label)
+                        .foregroundStyle(selected ? P.canopyDeep : P.ink)
+                        .frame(width: 30, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.detail).font(T.callout).foregroundStyle(selected ? P.ink : P.ink2)
+                        if examples {
+                            Text("例如，\(entry.example)").font(T.caption).foregroundStyle(P.ink2)
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if selected {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(P.canopyDeep).accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(selected ? P.canopySoft : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            if state.mode == .background {
+                Text("后台和独立默认最多 18 轮，轮次越多，模型费用可能越高。")
+                    .font(T.caption).foregroundStyle(P.ink2)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+            }
+            if !state.driveConsent {
+                Text("接管需要先在「安全」中允许使用真实鼠标和键盘。")
+                    .font(T.caption).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

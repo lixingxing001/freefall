@@ -45,10 +45,6 @@ struct CompactBar: View {
             VStack(alignment: .leading, spacing: 7) {
                 toolbar
                 commandField
-                if state.independent {
-                    Text("默认最多 18 轮，可能增加模型费用。")
-                        .font(T.caption).foregroundStyle(P.ink2)
-                }
                 CompactProgress(state: state, selectTarget: { choosingMode = true })
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
@@ -165,11 +161,8 @@ private struct CompactModeOptions: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("执行模式").font(T.headline)
             ModeSegments(state: state)
-            if state.independent {
-                IndependentTargetPicker(state: state)
-            } else {
-                Text(state.mode.note).font(T.callout).foregroundStyle(P.ink2)
-            }
+            if state.independent { IndependentTargetPicker(state: state) }
+            ModeComparison(state: state)
             if BrainLaunch.provider(named: state.provider).scripted {
                 Text("演示模型仅预演，不实际操作。").font(T.callout).foregroundStyle(P.holdDeep)
             }
@@ -177,7 +170,7 @@ private struct CompactModeOptions: View {
             Text(state.chineseSharing).font(T.caption).foregroundStyle(P.ink2)
             Text("连按两次 Esc 可紧急停止。").font(T.caption).foregroundStyle(P.ink2)
         }
-        .frame(width: 326, alignment: .leading)
+        .frame(width: 360, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .padding(14)
     }

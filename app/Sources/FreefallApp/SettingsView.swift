@@ -84,6 +84,7 @@ struct SettingsView: View {
                 LabeledContent("执行模式") {
                     ModeSegments(state: state).frame(width: 320)
                 }
+                ModeComparison(state: state, examples: true)
                 if state.independent { IndependentTargetPicker(state: state) }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {

@@ -11,6 +11,7 @@ struct PopoverView: View {
     /// (`CommandBox.maxHeight`); nil for previews and `--shot` renders.
     var maximumHeight: CGFloat?
     @ViewState private var activityHeight: CGFloat = 0
+    @ViewState private var comparingModes = false
     @FocusState var askFocused: Bool
 
     /// The controller for the popover or the floating window. AppKit places
@@ -265,6 +266,15 @@ struct PopoverView: View {
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
+            HStack {
+                Text("执行模式").font(T.label).foregroundStyle(P.ink)
+                Spacer()
+                Button("查看五种模式的区别") { comparingModes.toggle() }
+                    .buttonStyle(LinkButton())
+                    .popover(isPresented: $comparingModes) {
+                        ModeComparison(state: state).frame(width: 360).padding(12)
+                    }
+            }
             ModeSegments(state: state)
             if state.independent { IndependentTargetPicker(state: state) }
             if BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide {
