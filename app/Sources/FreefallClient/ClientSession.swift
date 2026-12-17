@@ -93,6 +93,8 @@ public struct GuideMark: Equatable, Sendable {
 
 /// What the UI (or freefall-client) hears about. All callbacks run on the main queue.
 public struct SessionEvents {
+    // 只记录接管类型，不传递按键内容、鼠标位置或屏幕信息。
+    public var onHalt: (ObservedInput.Kind?) -> Void = { _ in }
     public var log: (String) -> Void = { _ in }
     public var connected: (SessionCreated) -> Void = { _ in }
     public var disconnected: (String) -> Void = { _ in }
@@ -288,8 +290,14 @@ public final class ClientSession {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
-                DispatchQueue.main.async { self?.userInput(d) }
+            t.onDecision = { [weak self] d, input in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.userInput(d)
+                    if d == .interrupt && self.takeoverPending {
+                        self.events.onHalt(input.kind)
+                    }
+                }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -1383,6 +1391,7 @@ public final class ClientSession {
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }
+            if scope == .escape { events.onHalt(nil) }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
         }

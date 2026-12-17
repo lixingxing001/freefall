@@ -1,4 +1,4 @@
-"""Instant commands: a small English grammar matched before any model call.
+"""Instant commands: a small multilingual grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
@@ -187,6 +187,18 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+# 只接受完整、明确的中文短句。复合指令、否定句、带引号的文字交给规划器。
+_ZH_SHORTCUTS = {
+    "向下滚动": "scroll down", "往下滚动": "scroll down", "往下滑": "scroll down",
+    "向上滚动": "scroll up", "往上滚动": "scroll up", "往上滑": "scroll up",
+    "下一页": "page down", "上一页": "page up",
+    "下一个标签页": "next tab", "上一个标签页": "previous tab",
+    "放大": "zoom in", "缩小": "zoom out",
+    "新建标签页": "new tab", "刷新页面": "reload", "返回上一页": "go back",
+    "在页面中查找": "find", "再滑一点": "a little more",
+}
+
+
 def match(
     text: str,
     *,
@@ -208,7 +220,8 @@ def match(
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
-    request = _POLITE.sub("", text.strip())
+    request = _ZH_SHORTCUTS.get(text.strip().rstrip("。！"), text.strip())
+    request = _POLITE.sub("", request)
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):

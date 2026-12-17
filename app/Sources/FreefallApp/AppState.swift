@@ -50,6 +50,18 @@ struct PendingText: Equatable, ExpressibleByStringLiteral {
 
 /// History bookkeeping: brain events land on the record of their own run.
 enum TaskBook {
+    // 会话已销毁时没有服务端终态可等。保留步骤和历史，只结束未完成记录。
+    @discardableResult
+    static func settle(_ tasks: inout [TaskRecord], now: Date = Date()) -> Bool {
+        var changed = false
+        for i in tasks.indices where tasks[i].state == "active" || tasks[i].state == "queued" {
+            tasks[i].state = "stopped"
+            tasks[i].ended = tasks[i].ended ?? max(tasks[i].started, now)
+            changed = true
+        }
+        return changed
+    }
+
     static func run(session: String?, task: String) -> String { "\(session ?? "")/\(task)" }
 
     /// Applies a task update; a task first seen gets a new record (fresh
@@ -419,7 +431,18 @@ final class AppState: ObservableObject {
     var quietSessions = false
     var pendingText: [PendingText] = []
     var forcedMode: InputMode?
-    var session: ClientSession?
+    var session: ClientSession? {
+        willSet {
+            if session != nil && session !== newValue { finishSession() }
+        }
+    }
+    @Published var interruption: String?
+    func finishSession() {
+        if TaskBook.settle(&tasks) { HistoryStore.save(tasks, session: nil) }
+        brainSession = nil
+        label = .idle
+        interruption = nil
+    }
     let mic: any MicrophoneStreaming
     var audioSeq: UInt32 = 0
     /// Monotonic clock for the microphone arrival watchdog; replaced in tests.
@@ -519,6 +542,7 @@ final class AppState: ObservableObject {
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
+        if TaskBook.settle(&tasks), store === UserDefaults.standard { HistoryStore.save(tasks, session: nil) }
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -728,7 +752,10 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
+    var current: TaskRecord? {
+        guard let brainSession, let i = TaskBook.activeIndex(session: brainSession, in: tasks) else { return nil }
+        return tasks[i]
+    }
     var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
 
     // MARK: - Session
@@ -992,6 +1019,7 @@ final class AppState: ObservableObject {
             // a session refused before it opened (Drive without Input
             // Monitoring) would only fail again.
             let lost = self.status == .connected || self.reconnectAttempt > 0
+            self.session = nil
             self.status = .unreachable(why)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
@@ -1000,18 +1028,51 @@ final class AppState: ObservableObject {
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            if !l.on && self.live {
+                self.endLive(notify: false)
+                if let error = l.error, !error.isEmpty {
+                    self.showProblem(error.contains("GEMINI_API_KEY") || error.contains("no Gemini API key")
+                        ? "实时语音需要 Gemini API 密钥。你仍可使用文字指令。" : error)
+                }
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
             self?.showAnswer(text)
         }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.onHalt = { [weak self, weak s] kind in
+            guard let self, let s, self.session === s else { return }
+            let reason: String
+            switch kind {
+            case .mouseMove: reason = "检测到鼠标移动"
+            case .mouseDrag: reason = "检测到拖动"
+            case .scroll: reason = "检测到滚动"
+            case .mouseDown, .mouseUp: reason = "检测到鼠标点击"
+            case .keyDown, .keyUp, .flagsChanged: reason = "检测到键盘操作"
+            case nil: reason = "手动停止"
+            }
+            NSLog("Freefall halt: %@", kind?.rawValue ?? "stop")
+            self.interruption = reason
+            if kind == nil {
+                self.pendingText.removeAll()
+                if TaskBook.settle(&self.tasks) { HistoryStore.save(self.tasks, session: self.brainSession) }
+            }
+        }
+        s.events.label = { [weak self, weak s] l in
+            guard let self, let s, self.session === s else { return }
+            self.label = BuddyState(label: l.label)
+            if self.label == .thinking || self.label == .working { self.interruption = nil }
+        }
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
-        s.events.task = { [weak self] t in self?.taskUpdated(t) }
-        s.events.commandDone = { [weak self] c, out in
+        s.events.task = { [weak self, weak s] t in
+            guard let self, let s, self.session === s else { return }
+            if s.stopped && (t.state == "active" || t.state == "queued") { return }
+            self.taskUpdated(t)
+        }
+        s.events.commandDone = { [weak self, weak s] c, out in
+            guard let s, self?.session === s else { return }
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
         }
@@ -1022,7 +1083,10 @@ final class AppState: ObservableObject {
             let n = CompanionNotice.error(code: e.code, message: e.message)
             if n.full != n.short { self?.showProblem(n.full) }
         }
-        s.events.clock = { [weak self] c in self?.clock(c) }
+        s.events.clock = { [weak self, weak s] c in
+            guard let s, self?.session === s else { return }
+            self?.clock(c)
+        }
         s.events.log = { NSLog("Freefall: %@", $0) }
     }
 

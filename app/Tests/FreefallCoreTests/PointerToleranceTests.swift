@@ -38,12 +38,14 @@ import Testing
         #expect(PointerTolerance(rawValue: "standard") == .standard)
     }
 
-    @Test func standardCountsEventsAtAnyDistance() {
-        // Just below: 2 events in the window. Just above: 3, even with no travel.
+    @Test func standardRequiresDistinctPositions() {
+        // Just below: 2 events in the window. Just above: 3 distinct positions, even with tiny travel.
         var a = arbiter(.standard)
         #expect(drift(&a, events: 2, span: 0.2, travel: 500) == .ignore)
         a = arbiter(.standard)
-        #expect(drift(&a, events: 3, span: 0.2, travel: 0) == .interrupt)
+        #expect(drift(&a, events: 3, span: 0.2, travel: 0) == .ignore)
+        a = arbiter(.standard)
+        #expect(drift(&a, events: 3, span: 0.2, travel: 0.1) == .interrupt)
         // The window: 3 events over 0.26 s are not 3 inside 0.25 s.
         a = arbiter(.standard)
         #expect(drift(&a, events: 3, span: 0.26, travel: 100) == .ignore)

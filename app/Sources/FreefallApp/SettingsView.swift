@@ -7,6 +7,17 @@ struct SettingsView: View {
     enum Pane: String, CaseIterable, Identifiable {
         case general = "General", voice = "Voice", models = "Models", safety = "Safety", shortcuts = "Shortcuts", privacy = "Privacy", about = "About"
         var id: String { rawValue }
+        var chinese: String {
+            switch self {
+            case .general: return "通用"
+            case .voice: return "语音"
+            case .models: return "模型"
+            case .safety: return "安全"
+            case .shortcuts: return "快捷键"
+            case .privacy: return "隐私"
+            case .about: return "关于"
+            }
+        }
         var icon: (String, Color) {
             switch self {
             case .general: return ("gearshape.fill", .gray)
@@ -34,7 +45,7 @@ struct SettingsView: View {
         NavigationSplitView {
             List(Pane.allCases, selection: $pane) { p in
                 Label {
-                    Text(p.rawValue).font(T.body)
+                    Text(p.chinese).font(T.body)
                 } icon: {
                     Image(systemName: p.icon.0).font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
                         .frame(width: 20, height: 20)
@@ -58,7 +69,7 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .toggleStyle(CanopySwitch())
             .safeAreaInset(edge: .top, spacing: 0) {
-                Text((pane ?? .general).rawValue).font(T.title).foregroundStyle(P.ink)
+                Text((pane ?? .general).chinese).font(T.title).foregroundStyle(P.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.top, 14)
             }
@@ -69,52 +80,52 @@ struct SettingsView: View {
 
     var general: some View {
         Form {
-            Section(header: FormHeader("Behaviour")) {
-                LabeledContent("Input mode") {
+            Section(header: FormHeader("操作方式")) {
+                LabeledContent("执行模式") {
                     ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
-                        Text("Speed").accessibilityHidden(true)
+                        Text("速度").accessibilityHidden(true)
                         Spacer()
-                        Text("Careful").font(T.caption).foregroundStyle(P.ink3)
+                        Text("稳健").font(T.caption).foregroundStyle(P.ink3)
                         Slider(value: $state.speed, in: 0...1, step: 0.5).frame(width: 150)
-                            .accessibilityLabel("Speed")
-                        Text("Fast").font(T.caption).foregroundStyle(P.ink3)
+                            .accessibilityLabel("速度")
+                        Text("快速").font(T.caption).foregroundStyle(P.ink3)
                     }
-                    Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("稳健模式会在每一步后等待画面稳定。").font(T.callout).foregroundStyle(P.ink2)
                 }
-                Toggle("Show the buddy", isOn: $state.showBuddy)
-                Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Toggle("显示悬浮助手", isOn: $state.showBuddy)
+                Toggle("空闲时跟随鼠标", isOn: $state.followCursor)
             }
-            Section(header: FormHeader("Drawing on screen")) {
+            Section(header: FormHeader("屏幕标注")) {
                 Toggle(isOn: $state.drawingOn) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Let Freefall draw on my screen")
-                        Text("Boxes, arrows, numbered steps, notes and written answers. Esc clears them; click one to dismiss it.")
+                        Text("允许 Freefall 在屏幕上标注")
+                        Text("支持方框、箭头、序号、注释和文字回复。按 Esc 清空，点击单个标注可关闭。")
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
                 Toggle(isOn: $state.drawingsVisible) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Let the model see its drawings")
-                        Text("On: the drawings are in the screenshots, so the model can check where it drew. Private mode never includes them.")
+                        Text("允许模型查看自己的标注")
+                        Text("开启后，截图会包含标注，方便模型检查位置。隐私模式下始终不包含标注。")
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
-                Picker("Pointer speed", selection: $state.cursorSpeed) {
-                    Text("Slow").tag(Theme.Buddy.Speed.slow)
-                    Text("Normal").tag(Theme.Buddy.Speed.normal)
-                    Text("Fast").tag(Theme.Buddy.Speed.fast)
+                Picker("指针速度", selection: $state.cursorSpeed) {
+                    Text("慢速").tag(Theme.Buddy.Speed.slow)
+                    Text("正常").tag(Theme.Buddy.Speed.normal)
+                    Text("快速").tag(Theme.Buddy.Speed.fast)
                 }
                 .pickerStyle(.segmented)
             }
             startupSection
             safetySection
             brainSection
-            Section(header: FormHeader("Setup")) {
-                LabeledContent("Onboarding") {
-                    Button("Run onboarding again") { state.runOnboarding() }
+            Section(header: FormHeader("初始设置")) {
+                LabeledContent("使用引导") {
+                    Button("重新开始引导") { state.runOnboarding() }
                         .accessibilityHint("Opens the first-run setup from the start. Your settings and consent stay.")
                 }
             }
@@ -122,43 +133,43 @@ struct SettingsView: View {
     }
 
     var safetySection: some View {
-        Section(header: FormHeader("Safety")) {
+        Section(header: FormHeader("安全")) {
             Toggle(isOn: $state.confirmRisky) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Ask before sending, deleting, paying or entering a password")
-                    Text("Off: Freefall asks only before quitting an app or closing a window or tab.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("发送、删除、付款或输入密码前询问")
+                    Text("关闭后，仅在退出应用、关闭窗口或标签页前询问。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Stepper(value: $state.countdown, in: 1...10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("How long a confirmation waits. If you don't choose Now, Freefall does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                    HStack { Text("确认倒计时"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
+                    Text("等待确认的时间。未选择立即执行时，操作会取消。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Toggle(isOn: $state.driveConsent) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Allow Drive mode")
-                    Text("Drive uses your real mouse and keyboard. Press Esc twice to stop.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("允许接管模式")
+                    Text("接管模式使用真实鼠标和键盘。连按两次 Esc 停止。").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            LabeledContent("Stop") { Text("Esc twice, always on").foregroundStyle(P.ink2) }
+            LabeledContent("紧急停止") { Text("连按两次 Esc，始终有效").foregroundStyle(P.ink2) }
             VStack(alignment: .leading, spacing: 4) {
-                Picker("Pointer tolerance", selection: $state.pointerTolerance) {
-                    ForEach(PointerTolerance.allCases, id: \.self) { Text($0.title).tag($0) }
+                Picker("鼠标接管灵敏度", selection: $state.pointerTolerance) {
+                    ForEach(PointerTolerance.allCases, id: \.self) { Text($0 == .assistive ? "防抖" : $0 == .standard ? "标准" : "灵敏").tag($0) }
                 }
                 .pickerStyle(.segmented)
-                Text(state.pointerTolerance.note + " Used in Drive and Dry-run.").font(T.callout).foregroundStyle(P.ink2)
+                Text(state.pointerTolerance == .assistive ? "忽略轻微漂移，明显移动仍会接管。点击、滚动、按键立即生效。" : "适用于接管和模拟模式。鼠标轻微漂移导致中断时，可选择防抖。").font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }
 
     var brainSection: some View {
-        Section(header: FormHeader("Brain")) {
-            LabeledContent("Brain") {
+        Section(header: FormHeader("后台服务")) {
+            LabeledContent("后台服务") {
                 HStack(spacing: 8) {
                     statusDot
                     TextField("", text: $state.brainURL).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 230)
-                    if case .unreachable = state.status { Button("Retry") { state.connect() } }
+                    if case .unreachable = state.status { Button("重试") { state.connect() } }
                 }
             }
             if let note = state.brainNote {
@@ -166,12 +177,12 @@ struct SettingsView: View {
             }
             Toggle(isOn: $state.autoStartBrain) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Start the brain automatically")
-                    Text("When nothing answers at a local brain URL, Freefall starts one with your model and keys.")
+                    Text("自动启动后台服务")
+                    Text("本地服务地址无响应时，使用所选模型和密钥启动服务。")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            LabeledContent("Provider and model") {
+            LabeledContent("服务商与模型") {
                 HStack {
                     Picker("", selection: Binding(get: { state.provider }, set: { name in
                         state.provider = name
@@ -210,29 +221,29 @@ struct SettingsView: View {
     var models: some View {
         Form {
             brainSection
-            Section(header: FormHeader("API keys")) {
-                Picker("Key", selection: $keyAccount) {
+            Section(header: FormHeader("API 密钥")) {
+                Picker("密钥", selection: $keyAccount) {
                     ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono) }
                 }
                 .onChange(of: keyAccount) { _, _ in
                     keyDraft = KeychainDraft()
                 }
                 if KeychainStore.has(account: keyAccount) && !keyDraft.replacing {
-                    LabeledContent("Saved in Keychain") {
-                        Button("Replace") { keyDraft.beginReplacement() }
+                    LabeledContent("已存入钥匙串") {
+                        Button("替换") { keyDraft.beginReplacement() }
                     }
                 } else {
                     HStack {
                         SecureField("Paste the key", text: $keyDraft.value)
-                        Button("Save") {
+                        Button("保存") {
                             if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
                                 state.keySaved(account: keyAccount)
                             }
                         }.disabled(!keyDraft.canSave)
                     }
                 }
-                if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+                if keyDraft.saveFailed { Text("无法保存到钥匙串，请重试。").foregroundStyle(.red) }
+                Text("密钥保存在登录钥匙串中。Freefall 仅通过环境变量传给它启动的本地服务，不写入文件或日志。保存密钥或切换模型将重启服务。自行启动或远程运行的服务使用各自的环境变量。")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -242,14 +253,14 @@ struct SettingsView: View {
 
     var privacy: some View {
         Form {
-            Section(header: FormHeader("What leaves your Mac")) {
-                Picker("Share", selection: $state.captureMode) {
-                    Text("Whole screen").tag(CaptureMode.screen)
-                    Text("Private mode: one app").tag(CaptureMode.app)
+            Section(header: FormHeader("共享范围")) {
+                Picker("共享内容", selection: $state.captureMode) {
+                    Text("整个屏幕").tag(CaptureMode.screen)
+                    Text("隐私模式，仅共享一个应用").tag(CaptureMode.app)
                 }
                 if state.captureMode == .app {
-                    Picker("App to share", selection: $state.privateApp) {
-                        Text("Pick an app").tag("")
+                    Picker("共享的应用", selection: $state.privateApp) {
+                        Text("选择应用").tag("")
                         ForEach(Self.appChoices(state.privateApp), id: \.self) { Text($0).tag($0) }
                     }
                 }
@@ -267,15 +278,15 @@ struct SettingsView: View {
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
-            Section(header: FormHeader("What the model sees")) {
-                Toggle("Let the model see Freefall", isOn: $state.letModelSeeFreefall)
-                Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
+            Section(header: FormHeader("模型可见内容")) {
+                Toggle("允许模型看到 Freefall", isOn: $state.letModelSeeFreefall)
+                Text("关闭后，截图会隐藏悬浮助手、提示条和主面板。").font(T.callout).foregroundStyle(P.ink2)
             }
             memorySection
             appNotesSection
-            Section(header: FormHeader("Permissions")) {
+            Section(header: FormHeader("系统权限")) {
                 let granted = state.currentPermissions()
-                permissionRow("Screen Recording", granted.screenRecordingWorks) {
+                permissionRow("屏幕录制", granted.screenRecordingWorks) {
                     PermissionsModel.open("Privacy_ScreenCapture")
                 }
                 permissionRow(ControlPermission.name(), granted.accessibility) {
@@ -287,8 +298,8 @@ struct SettingsView: View {
                 if let stale = InputReadiness.staleGrantNote(granted) {
                     Text(stale).font(T.callout).foregroundStyle(P.ink2)
                 }
-                permissionRow("Microphone", mic.status == .authorized,
-                              button: mic.status == .notDetermined ? "Allow" : "Open") {
+                permissionRow("麦克风", mic.status == .authorized,
+                              button: mic.status == .notDetermined ? "允许" : "打开") {
                     Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
                 }
                 .disabled(mic.requesting)
@@ -307,7 +318,7 @@ struct SettingsView: View {
         return apps
     }
 
-    func permissionRow(_ name: String, _ ok: Bool, button: String = "Open", action: @escaping () -> Void) -> some View {
+    func permissionRow(_ name: String, _ ok: Bool, button: String = "打开", action: @escaping () -> Void) -> some View {
         LabeledContent(name) {
             HStack {
                 Image(systemName: ok ? "checkmark.circle.fill" : "circle").foregroundStyle(ok ? P.landed : P.ink3)
@@ -318,33 +329,33 @@ struct SettingsView: View {
 
     var shortcuts: some View {
         Form {
-            Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk (hold)") {
+            Section(header: FormHeader("快捷键")) {
+                LabeledContent("按住说话") {
                     ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open],
                                      clearable: false) { s in
                         if let s { state.companion.talk = s }
                     }
                 }
-                LabeledContent("Open the command box") {
+                LabeledContent("打开指令框") {
                     ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop],
                                      clearable: true) { s in
                         state.companion.open = s
                     }
                 }
                 if let note = state.openShortcutNote { Text(note).font(T.callout).foregroundStyle(P.cutaway) }
-                LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
-                LabeledContent("Also stop with") {
+                LabeledContent("停止全部操作") { Keycap(text: "Esc Esc") }
+                LabeledContent("其他停止快捷键") {
                     ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open],
                                      clearable: true) { s in
                         state.companion.stop = s
                     }
                 }
-                LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
+                LabeledContent("确认 / 取消") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
                 if let note = state.shortcutNote { Text(note).font(T.callout).foregroundStyle(P.cutaway) }
-                Text("Esc twice always stops everything and cannot be changed. Shortcuts macOS already uses (Spotlight, screenshots, app switching and others) are refused.")
+                Text("连按两次 Esc 始终停止全部操作。不能使用 macOS 已占用的聚焦搜索、截屏等快捷键。")
                     .font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.talk != .defaultTalk {
-                    Button("Restore ⌃Space") { state.companion.talk = .defaultTalk }.buttonStyle(LinkButton())
+                    Button("恢复 Control + 空格") { state.companion.talk = .defaultTalk }.buttonStyle(LinkButton())
                 }
             }
         }
@@ -354,24 +365,24 @@ struct SettingsView: View {
 
     var voice: some View {
         Form {
-            Section(header: FormHeader("Voice")) {
-                Picker("Microphone", selection: Binding(get: { state.companion.microphoneUID ?? "" },
+            Section(header: FormHeader("语音")) {
+                Picker("麦克风", selection: Binding(get: { state.companion.microphoneUID ?? "" },
                                                         set: { state.companion.microphoneUID = $0.isEmpty ? nil : $0 })) {
-                    Text("System default").tag("")
+                    Text("系统默认").tag("")
                     ForEach(microphoneList) { Text($0.name).tag($0.uid) }
                     if let uid = state.companion.microphoneUID, MicrophoneChoice.resolve(uid: uid, in: microphoneList) == nil {
-                        Text("Not connected (system default)").tag(uid)
+                        Text("未连接，使用系统默认").tag(uid)
                     }
                 }
-                LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
+                LabeledContent("格式") { Text("24 kHz 单声道，每段 40 毫秒").font(T.mono).foregroundStyle(P.ink2) }
+                Text("按住说话时开启麦克风，实时语音期间持续开启。设备断开后使用系统默认麦克风。")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
-            Section(header: FormHeader("Speech to text")) {
+            Section(header: FormHeader("语音转文字")) {
                 Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Voice stays on this Mac")
-                        Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
+                        Text("仅在本机识别语音")
+                        Text("语音由本机 Whisper 服务（\(BrainLaunch.Voice.localURL)）转成文字。音频不会上传，指令文字仍会发送给所选模型。开启后无法使用实时语音。请先按 README 配置本地服务。")
                             .font(T.callout).foregroundStyle(P.ink2)
                         if let m = LocalSpeechModel.named(state.speechModel) {
                             // The model wins over this switch, so off here does not mean Live can start.
@@ -380,32 +391,32 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
+                Picker("识别语言", selection: Binding(get: { state.voiceLanguage }, set: { code in
                     state.voiceLanguage = code
                     state.brainSettingsChanged()
                 })) {
-                    ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.name).tag($0.code) }
+                    ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.code == "zh" ? "中文" : $0.code.isEmpty ? "自动检测" : $0.name).tag($0.code) }
                 }
-                Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Freefall starts.")
+                Text("指定语音识别和理解指令时使用的语言，仅对 Freefall 启动的服务生效。")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             SpeechRecognitionSection(state: state)
-            Section(header: FormHeader("Spoken replies")) {
+            Section(header: FormHeader("语音播报")) {
                 Toggle(isOn: $state.voiceOn) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Speak replies")
-                        Text("Off by default. Answers are always written on screen; this reads them out loud too.")
+                        Text("朗读回复")
+                        Text("默认关闭。开启后会同时显示和朗读回复。")
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
-                Picker("Voice engine", selection: $state.voiceEngine) {
-                    Text("On this Mac").tag(SpeechSettings.Engine.system)
-                    Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
+                Picker("语音引擎", selection: $state.voiceEngine) {
+                    Text("本机").tag(SpeechSettings.Engine.system)
+                    Text("OpenAI 云端").tag(SpeechSettings.Engine.openai)
                 }
                 .disabled(!state.voiceOn)
                 .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
-                Picker("Voice", selection: $state.voiceName) {
-                    Text("Default").tag("")
+                Picker("语音", selection: $state.voiceName) {
+                    Text("默认").tag("")
                     if state.voiceEngine == .system {
                         ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                     } else {
@@ -414,16 +425,16 @@ struct SettingsView: View {
                 }
                 .disabled(!state.voiceOn)
                 HStack {
-                    Text("Rate").accessibilityHidden(true)
+                    Text("语速").accessibilityHidden(true)
                     Spacer()
-                    Text("Slow").font(T.caption).foregroundStyle(P.ink3)
+                    Text("慢速").font(T.caption).foregroundStyle(P.ink3)
                     Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
                         .accessibilityLabel("Speech rate")
-                    Text("Fast").font(T.caption).foregroundStyle(P.ink3)
+                    Text("快速").font(T.caption).foregroundStyle(P.ink3)
                 }
                 .disabled(!state.voiceOn)
-                LabeledContent("Test") {
-                    Button("Play a test reply") { state.playTestReply() }
+                LabeledContent("测试") {
+                    Button("试听回复") { state.playTestReply() }
                         .accessibilityHint("Speaks one sample line in the chosen voice. No microphone needed.")
                 }
                 .disabled(!state.voiceOn)
@@ -442,8 +453,8 @@ struct SettingsView: View {
     @ViewState var launchNote: String?
 
     var startupSection: some View {
-        Section(header: FormHeader("Startup")) {
-            Toggle("Open Freefall at login", isOn: Binding(get: { launchAtLogin }, set: { on in
+        Section(header: FormHeader("启动")) {
+            Toggle("登录时启动 Freefall", isOn: Binding(get: { launchAtLogin }, set: { on in
                 state.loginItem.set(on)
                 launchAtLogin = state.loginItem.isOn
                 launchNote = state.loginItem.note
@@ -451,8 +462,8 @@ struct SettingsView: View {
             if let launchNote { Text(launchNote).font(T.callout).foregroundStyle(P.ink2) }
             Toggle(isOn: $state.updateDaily) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Check for updates once a day")
-                    Text("Asks GitHub for a newer signed release and only tells you; nothing downloads without your OK. Off: Freefall checks only when you pick Check for Updates in the menu-bar icon's right-click menu.")
+                    Text("每天检查更新")
+                    Text("检查上游的签名版本，仅提示，不自动下载。关闭后可通过菜单栏手动检查。安装官方版本会覆盖此中文定制版。")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
@@ -466,25 +477,25 @@ struct SettingsView: View {
     @ViewState var memoryContents = MemoryStore.Contents()
 
     var memorySection: some View {
-        Section(header: FormHeader("Memory")) {
+        Section(header: FormHeader("记忆")) {
             Toggle(isOn: $state.companion.memoryEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Remember my recent tasks and preferences")
-                    Text("Kept only on this Mac in ~/.freefall/memory.json (readable by you alone). A short summary goes to the model you picked with each request, so it plans with your context. Nothing else leaves the Mac.")
+                    Text("记住最近任务和偏好")
+                    Text("记忆保存在本机 ~/.freefall/memory.json，仅当前用户可读。每次请求都会向所选模型发送一份简短摘要。")
                         .font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             if memoryContents.isEmpty {
-                Text("Nothing remembered yet.").font(T.callout).foregroundStyle(P.ink3)
+                Text("暂无记忆").font(T.callout).foregroundStyle(P.ink3)
             } else {
                 ForEach(memoryContents.preferences) { e in
-                    LabeledContent("Preference") { Text(e.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
+                    LabeledContent("偏好") { Text(e.text).font(T.callout).lineLimit(2).textSelection(.enabled) }
                 }
                 ForEach(memoryContents.tasks) { e in
-                    LabeledContent("Task") { Text(e.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
+                    LabeledContent("任务") { Text(e.text).font(T.callout).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
                 }
             }
-            Button("Clear memory") {
+            Button("清空记忆") {
                 state.clearMemory()
                 memoryContents = state.memory.load()
             }
@@ -496,8 +507,8 @@ struct SettingsView: View {
     /// Per-app notes (#143): the brain keeps them and sends an app's notes
     /// only while that app is the one Freefall works in or the one in front.
     var appNotesSection: some View {
-        Section(header: FormHeader("Notes for one app")) {
-            Text("Instructions the model follows in one app only, such as how to sign emails in your mail app. An app's notes are sent only with requests while that app is the one Freefall works in or the one in front, never for other apps. They never turn confirmations off.")
+        Section(header: FormHeader("应用专属指令")) {
+            Text("仅在操作指定应用或该应用位于前台时发送这些指令，例如邮件签名格式。指令不会关闭安全确认。")
                 .font(T.callout).foregroundStyle(P.ink2)
             Text(Disclosure.appNotesLine(recipient: state.notesRecipient)).font(T.callout).foregroundStyle(P.ink2)
             if !appNotes.answer.enabled {
@@ -514,16 +525,16 @@ struct SettingsView: View {
                                 Text(line).font(T.callout).lineLimit(2).textSelection(.enabled)
                             }
                         }
-                        Button("Remove") { removeNotesApp = app }
+                        Button("移除") { removeNotesApp = app }
                             .disabled(appNotes.working)
                     }
                 }
             }
-            Picker("App", selection: $noteApp) {
-                Text("Choose a running app").tag("")
+            Picker("应用", selection: $noteApp) {
+                Text("选择运行中的应用").tag("")
                 ForEach(appNotes.choices, id: \.self) { Text($0).tag($0) }
             }
-            TextField("Note", text: $noteText, prompt: Text("One line, up to 200 characters"))
+            TextField("指令", text: $noteText, prompt: Text("单行，最多 200 个字符"))
             Button("Add note") {
                 appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
             }
@@ -556,13 +567,13 @@ struct SettingsView: View {
                     DropMark(size: 36)
                     VStack(alignment: .leading) {
                         Text("Freefall").font(T.title)
-                        Text("Version \(Freefall.version). Open source, model-agnostic.").font(T.callout).foregroundStyle(P.ink2)
+                        Text("版本 \(Freefall.version) · 中文定制版 1").font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
             }
-            Section(header: FormHeader("Something not working?")) {
+            Section(header: FormHeader("故障排查")) {
                 HStack {
-                    Button("Copy a report") { reportNote = state.pasteboard.write(state.diagnosticReport()) ? "Copied" : "Could not copy" }
+                    Button("复制诊断报告") { reportNote = state.pasteboard.write(state.diagnosticReport()) ? "已复制" : "复制失败" }
                     if let reportNote { Text(reportNote).font(T.caption).foregroundStyle(P.ink2) }
                 }
                 Text(DiagnosticReport.contents).font(T.callout).foregroundStyle(P.ink2)

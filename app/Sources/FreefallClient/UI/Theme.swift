@@ -131,6 +131,19 @@ public enum BuddyState: String, CaseIterable, Sendable {
         }
     }
 
+    public var chineseStatus: String {
+        switch self {
+        case .idle: return "就绪"
+        case .listening: return "聆听中"
+        case .thinking: return "思考中"
+        case .working: return "操作中"
+        case .waiting: return "等待确认"
+        case .paused: return "已暂停"
+        case .error: return "出错"
+        case .done: return "已完成"
+        }
+    }
+
     public var word: String {
         switch self {
         case .idle: return ""

@@ -141,7 +141,12 @@ public struct InputArbiter: Sendable {
         case .keyDown, .mouseDown, .scroll, .mouseDrag, .flagsChanged:
             return .interrupt
         case .mouseMove:
-            moves = moves.filter { e.time - $0.time <= moveWindow } + [(e.time, e.x, e.y)]
+            // 同一坐标重复上报不代表用户移动了鼠标。真实位移和所有按键仍按原规则接管。
+            moves.removeAll { e.time - $0.time > moveWindow }
+            if moveThreshold == PointerTolerance.standard.moveThreshold, minTravel == 0, let x = e.x, let y = e.y, let last = moves.last, last.x == x, last.y == y {
+                return .ignore
+            }
+            moves.append((e.time, e.x, e.y))
             guard moves.count >= moveThreshold else { return .ignore }
             guard minTravel > 0, let a = moves.first, let ax = a.x, let ay = a.y, let bx = e.x, let by = e.y else {
                 return .interrupt
