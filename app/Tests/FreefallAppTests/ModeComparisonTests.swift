@@ -40,3 +40,27 @@ struct ModeComparisonTests {
         #expect(measure() == idle)
     }
 }
+
+extension ModeComparisonTests {
+    @Test func composingChineseDoesNotSubmitBeforeCandidateIsCommitted() {
+        _ = NSApplication.shared
+        let app = onboardingState()
+        let field = CompactTextInput.Field()
+        var submitted: [String] = []
+        field.input = CompactTextInput(text: Binding(get: { app.draft }, set: { app.draft = $0 }),
+                                       editing: .constant(false), placeholder: "") {
+            submitted.append(app.draft)
+        }
+        let editor = NSTextView()
+        let enter = #selector(NSResponder.insertNewline(_:))
+        editor.setMarkedText("shi", selectedRange: NSRange(location: 3, length: 0),
+                             replacementRange: NSRange(location: 0, length: 0))
+        #expect(editor.hasMarkedText())
+        #expect(!field.control(field, textView: editor, doCommandBy: enter))
+        #expect(submitted.isEmpty)
+        editor.unmarkText()
+        editor.string = "写一首诗"
+        #expect(field.control(field, textView: editor, doCommandBy: enter))
+        #expect(submitted == ["写一首诗"])
+    }
+}

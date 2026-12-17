@@ -14,7 +14,7 @@ struct CompactBar: View {
     let hide: () -> Void
 
     @ViewState private var choosingMode = false
-    @FocusState private var editing: Bool
+    @ViewState private var editing = false
 
     init(state: AppState, openSettings: @escaping () -> Void, openHistory: @escaping () -> Void,
          openFull: @escaping () -> Void, hide: @escaping () -> Void) {
@@ -113,7 +113,6 @@ struct CompactBar: View {
     private func submit() {
         guard !state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if targetMissing { choosingMode = true; return }
-        editing = false
         state.ask(state.draft)
     }
 
@@ -133,11 +132,10 @@ struct CompactBar: View {
             .disabled(state.live)
             .accessibilityLabel(state.listening ? "结束语音输入" : "开始语音输入")
             .help(state.listening ? "结束语音并发送" : "点击说话，或按住 \(state.companion.talk.display)")
-            TextField(state.listening ? "正在聆听…" : "想让 Freefall 做什么？", text: $state.draft)
-                .textFieldStyle(.plain).font(T.body).foregroundStyle(P.ink)
-                .focused($editing)
-                .onReceive(NotificationCenter.default.publisher(for: Self.focusRequest)) { _ in editing = true }
-                .onSubmit { submit() }
+            CompactTextInput(text: $state.draft, editing: $editing,
+                             placeholder: state.listening ? "正在聆听…" : "想让 Freefall 做什么？",
+                             submit: submit)
+                .frame(maxWidth: .infinity).frame(height: 22)
             Button(action: submit) {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 22))
                     .foregroundStyle(P.canopy).frame(width: 26, height: 26)
@@ -304,4 +302,96 @@ private struct CompactDragArea: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Handle { Handle() }
     func updateNSView(_ view: Handle, context: Context) { view.toolTip = hint }
+}
+
+/// 原生编辑器持有中文输入法的组字状态。只有系统实际进入编辑时才显示焦点边框。
+struct CompactTextInput: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var editing: Bool
+    let placeholder: String
+    let submit: () -> Void
+
+    final class Field: NSTextField, NSTextFieldDelegate {
+        var input: CompactTextInput?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            (window as? CompactPanel)?.activateForTyping()
+            super.mouseDown(with: event)
+            if currentEditor() == nil { window?.makeFirstResponder(self) }
+        }
+
+        @objc func focusRequested(_ note: Notification) {
+            guard let panel = window as? CompactPanel, note.object as? CompactPanel === panel,
+                  panel.isVisible else { return }
+            panel.activateForTyping()
+            panel.makeFirstResponder(self)
+        }
+
+        @objc func keyChanged(_ note: Notification) {
+            guard let panel = window, note.object as? NSWindow === panel else { return }
+            input?.editing = panel.isKeyWindow && NSApp.isActive && currentEditor() != nil
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            input?.editing = window?.isKeyWindow == true && NSApp.isActive
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            input?.editing = false
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let editor = currentEditor() as? NSTextView, !editor.hasMarkedText() else { return }
+            input?.text = editor.string
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() else { return false }
+            input?.text = textView.string
+            input?.submit()
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 13)
+        field.isEditable = true
+        field.isSelectable = true
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byClipping
+        field.cell?.isScrollable = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.delegate = field
+        let center = NotificationCenter.default
+        center.addObserver(field, selector: #selector(Field.focusRequested(_:)), name: CompactBar.focusRequest, object: nil)
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            center.addObserver(field, selector: #selector(Field.keyChanged(_:)), name: name, object: nil)
+        }
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        field.input = self
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel("Freefall 指令")
+        if let editor = field.currentEditor() as? NSTextView {
+            // 更新进度时不能用上一帧草稿覆盖正在组合的拼音。
+            if !editor.hasMarkedText(), editor.string != text { editor.string = text }
+        } else if field.stringValue != text {
+            field.stringValue = text
+        }
+    }
+
+    static func dismantleNSView(_ field: Field, coordinator: ()) {
+        NotificationCenter.default.removeObserver(field)
+        field.input = nil
+        field.delegate = nil
+    }
 }

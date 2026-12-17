@@ -27,6 +27,12 @@ final class CompactPanel: NSPanel, NSWindowDelegate {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    // 仅用户主动点击和打开快捷键能激活应用。进度、回复与重新排版不抢键盘。
+    func activateForTyping() {
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        if !isKeyWindow { makeKeyAndOrderFront(nil) }
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
            event.keyCode == UInt16(kVK_ANSI_W) {
@@ -204,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let initial = CGRect(x: visible.maxX - CompactBar.width - 18, y: visible.maxY - 126,
                              width: CompactBar.width, height: 108)
         let panel = CompactPanel(contentRect: CommandBox.clamped(initial, to: visible),
-                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 styleMask: [.borderless],
                                  backing: .buffered, defer: false)
         panel.delegate = panel
         panel.hidesOnDeactivate = false
@@ -247,7 +253,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func hideCompact() {
         wantsCompact = false
+        let returnFocus = compactPanel?.isKeyWindow == true && NSApp.isActive
+        compactPanel?.makeFirstResponder(nil)
         compactPanel?.orderOut(nil)
+        if returnFocus { NSApp.deactivate() }
     }
 
     /// 菜单栏或打开快捷键明确请求输入，才让小窗成为键盘目标。
@@ -258,10 +267,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wantsCompact = true
         refreshCompactVisibility()
         guard let panel = compactPanel, panel.isVisible else { return }
-        panel.makeKeyAndOrderFront(nil)
+        panel.activateForTyping()
         DispatchQueue.main.async { [weak panel] in
-            guard panel?.isKeyWindow == true else { return }
-            NotificationCenter.default.post(name: CompactBar.focusRequest, object: nil)
+            guard let panel, panel.isVisible else { return }
+            NotificationCenter.default.post(name: CompactBar.focusRequest, object: panel)
         }
     }
 
